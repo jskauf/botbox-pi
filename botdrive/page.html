@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>swope-bot</title>
+<style>
+  :root { --bg:#12151a; --panel:#1c2129; --line:#2c333e; --text:#eef1f5; --dim:#97a1af; --go:#2fb170; --stop:#e04545; --accent:#e23b3b; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overscroll-behavior:none; touch-action:none; user-select:none; -webkit-user-select:none; }
+  main { max-width:520px; margin:0 auto; height:100%; display:flex; flex-direction:column; padding:14px 16px 18px; gap:12px; }
+  header { display:flex; align-items:baseline; justify-content:space-between; }
+  h1 { font-size:20px; margin:0; letter-spacing:.2px; }
+  #batt { color:var(--dim); font-variant-numeric:tabular-nums; }
+  #state { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 14px; min-height:46px; display:flex; align-items:center; gap:10px; }
+  #dot { width:12px; height:12px; border-radius:50%; background:var(--dim); flex:none; }
+  #state.armed #dot { background:var(--go); } #state.bad #dot { background:var(--stop); }
+  #pad { flex:1; min-height:220px; position:relative; background:var(--panel); border:1px solid var(--line); border-radius:18px; touch-action:none; overflow:hidden; }
+  #pad::before, #pad::after { content:""; position:absolute; background:var(--line); }
+  #pad::before { left:50%; top:12%; bottom:12%; width:1px; } #pad::after { top:50%; left:12%; right:12%; height:1px; }
+  #knob { position:absolute; width:84px; height:84px; margin:-42px 0 0 -42px; left:50%; top:50%; border-radius:50%; background:#3a4350; border:2px solid #56606f; pointer-events:none; }
+  .armed #knob { background:var(--accent); border-color:#ff7b7b; }
+  #hint { position:absolute; left:0; right:0; bottom:10px; text-align:center; color:var(--dim); font-size:13px; pointer-events:none; }
+  .row { display:flex; gap:10px; }
+  button { flex:1; border:1px solid var(--line); background:var(--panel); color:var(--text); font:inherit; font-weight:600; padding:14px 8px; border-radius:12px; touch-action:manipulation; }
+  button.on { border-color:var(--accent); background:#3a1f22; }
+  #arm { background:var(--go); border-color:var(--go); color:#06150d; }
+  #stop { background:var(--stop); border-color:var(--stop); color:#fff; font-size:20px; padding:18px 8px; }
+  button:disabled { opacity:.45; }
+  #lights { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px; display:flex; flex-direction:column; gap:8px; }
+  #lights .row { flex-wrap:wrap; gap:6px; align-items:center; }
+  #lights button { padding:8px 6px; font-size:14px; flex:1 0 auto; }
+  #ledon { flex:0 0 96px !important; }
+  #ledon.on { background:#f5c400; border-color:#f5c400; color:#1a1400; }
+  #colours button { flex:0 0 30px; width:30px; height:30px; padding:0; border-radius:50%; border:2px solid var(--line); }
+  #colours button.on { border-color:#fff; box-shadow:0 0 0 2px var(--bg), 0 0 0 4px #fff; }
+</style>
+</head>
+<body>
+<main id="app">
+  <header><h1 id="name">swope-bot</h1><span id="batt"></span></header>
+  <div id="state"><span id="dot"></span><span id="msg">Connecting…</span></div>
+  <div id="pad"><div id="knob"></div><div id="hint">Press Start, then drag to drive</div></div>
+  <div id="lights">
+    <div class="row"><button id="ledon">Lights</button><div class="row" id="colours" style="flex:1"></div></div>
+    <div class="row" id="patterns"></div>
+  </div>
+  <div class="row" id="speeds"></div>
+  <div class="row"><button id="arm">Start</button></div>
+  <div class="row"><button id="stop">STOP</button></div>
+</main>
+<script>
+(function () {
+  var id = Math.random().toString(36).slice(2, 8);
+  var pin = ""; try { pin = localStorage.getItem("pin") || ""; } catch (e) {}
+  var st = { armed: false }, joy = { v: 0, w: 0 }, keys = {}, sentZero = 0, lastOk = 0;
+  var $ = function (i) { return document.getElementById(i); };
+  var app = $("app"), pad = $("pad"), knob = $("knob");
+
+  function post(path, body) {
+    body = body || {}; body.pin = pin; body.id = id;
+    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(function (r) {
+        if (r.status === 403) {
+          var p = window.prompt("PIN for this bot:"); if (p) { pin = p; try { localStorage.setItem("pin", p); } catch (e) {} }
+          throw new Error("pin");
+        }
+        return r.json();
+      }).then(function (s) { lastOk = Date.now(); render(s); return s; });
+  }
+
+  function render(s) {
+    st = s;
+    $("name").textContent = s.name;
+    $("batt").textContent = s.volts ? s.volts.toFixed(1) + " V" : "";
+    var bad = !s.online || s.estop || s.fault, text;
+    if (!s.online) text = "Motor driver not answering. Is the bot's main power on?";
+    else if (s.estop) text = "E-stop button is pressed. Release it, then press Start.";
+    else if (s.armed) text = s.driver && s.driver !== "web:" + id ? "Armed. Someone else is driving (" + (s.driver === "remote" ? "remote" : "another phone") + ")." : "Armed. Drag to drive.";
+    else text = "Stopped" + (s.message && s.message !== "ready" && s.message !== "stopped" ? " (" + s.message + ")" : "") + ". Press Start.";
+    if (s.remote) text += " Remote: " + s.remote + ".";
+    $("msg").textContent = text;
+    $("state").className = bad ? "bad" : (s.armed ? "armed" : "");
+    app.className = s.armed ? "armed" : "";
+    $("arm").disabled = s.armed || !s.online || s.estop;
+    var box = $("speeds");
+    if (box.children.length !== s.levels.length) {
+      box.innerHTML = "";
+      s.levels.forEach(function (n, i) {
+        var b = document.createElement("button"); b.textContent = n;
+        b.onclick = function () { post("/speed", { level: i }); };
+        box.appendChild(b);
+      });
+    }
+    for (var i = 0; i < box.children.length; i++) box.children[i].className = i === s.level ? "on" : "";
+    var L = s.led; $("lights").style.display = L ? "" : "none";
+    if (L) {
+      var cb = $("colours"), pb = $("patterns"), names = Object.keys(L.colours);
+      if (cb.children.length !== names.length) {
+        cb.innerHTML = "";
+        names.forEach(function (n) {
+          var b = document.createElement("button"); b.title = n; b.setAttribute("aria-label", n);
+          b.style.background = "rgb(" + L.colours[n].join(",") + ")";
+          b.onclick = function () { post("/led", { on: true, colour: n }); };
+          cb.appendChild(b);
+        });
+      }
+      if (pb.children.length !== L.patterns.length) {
+        pb.innerHTML = "";
+        L.patterns.forEach(function (n) {
+          var b = document.createElement("button"); b.textContent = n.charAt(0).toUpperCase() + n.slice(1);
+          b.onclick = function () { post("/led", { on: true, pattern: n }); };
+          pb.appendChild(b);
+        });
+      }
+      for (i = 0; i < cb.children.length; i++) cb.children[i].className = L.on && names[i] === L.colour ? "on" : "";
+      for (i = 0; i < pb.children.length; i++) pb.children[i].className = L.on && L.patterns[i] === L.pattern ? "on" : "";
+      $("ledon").className = L.on ? "on" : ""; $("ledon").textContent = L.on ? "Lights on" : "Lights off";
+    }
+  }
+  $("ledon").onclick = function () { post("/led", { on: !(st.led && st.led.on) }); };
+
+  // --- joystick -----------------------------------------------------------
+  var active = null;
+  function move(ev) {
+    var r = pad.getBoundingClientRect(), R = Math.min(r.width, r.height) / 2 - 46;
+    var x = ev.clientX - (r.left + r.width / 2), y = ev.clientY - (r.top + r.height / 2);
+    var d = Math.hypot(x, y); if (d > R) { x *= R / d; y *= R / d; }
+    knob.style.left = (r.width / 2 + x) + "px"; knob.style.top = (r.height / 2 + y) + "px";
+    joy.w = Math.abs(x / R) < 0.08 ? 0 : x / R; joy.v = Math.abs(y / R) < 0.08 ? 0 : -y / R;
+  }
+  function release() { active = null; joy.v = joy.w = 0; knob.style.left = "50%"; knob.style.top = "50%"; }
+  pad.addEventListener("pointerdown", function (ev) { active = ev.pointerId; pad.setPointerCapture(active); move(ev); ev.preventDefault(); });
+  pad.addEventListener("pointermove", function (ev) { if (ev.pointerId === active) move(ev); });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (n) { pad.addEventListener(n, function (ev) { if (ev.pointerId === active) release(); }); });
+
+  // --- keyboard -------------------------------------------------------------
+  var map = { ArrowUp: "u", w: "u", ArrowDown: "d", s: "d", ArrowLeft: "l", a: "l", ArrowRight: "r", d: "r" };
+  window.addEventListener("keydown", function (ev) {
+    if (ev.key === " " || ev.key === "Escape") { stop(); ev.preventDefault(); return; }
+    var k = map[ev.key.length === 1 ? ev.key.toLowerCase() : ev.key]; if (k) { keys[k] = 1; ev.preventDefault(); }
+  });
+  window.addEventListener("keyup", function (ev) { var k = map[ev.key.length === 1 ? ev.key.toLowerCase() : ev.key]; if (k) keys[k] = 0; });
+  window.addEventListener("blur", function () { keys = {}; release(); });
+  document.addEventListener("visibilitychange", function () { if (document.hidden) { keys = {}; release(); } });
+
+  // --- gamepad paired to this phone/laptop ------------------------------------
+  var padBtn = {};
+  function gamepad() {
+    var list = navigator.getGamepads ? navigator.getGamepads() : [], out = { v: 0, w: 0 };
+    for (var i = 0; i < list.length; i++) {
+      var g = list[i]; if (!g) continue;
+      var x = g.axes[0] || 0, y = g.axes[1] || 0;
+      if (g.buttons[12] && g.buttons[12].pressed) y = -1; if (g.buttons[13] && g.buttons[13].pressed) y = 1;
+      if (g.buttons[14] && g.buttons[14].pressed) x = -1; if (g.buttons[15] && g.buttons[15].pressed) x = 1;
+      out.v = Math.abs(y) < 0.15 ? 0 : -y; out.w = Math.abs(x) < 0.15 ? 0 : x;
+      [[0, stop], [9, arm], [1, function () { post("/speed", { level: st.level + 1 }); }], [2, function () { post("/speed", { level: st.level - 1 }); }]].forEach(function (p) {
+        var down = g.buttons[p[0]] && g.buttons[p[0]].pressed, key = i + ":" + p[0];
+        if (down && !padBtn[key]) p[1](); padBtn[key] = down;
+      });
+      break;
+    }
+    return out;
+  }
+
+  function arm() { post("/arm").catch(function () {}); }
+  function stop() { release(); keys = {}; fetch("/stop", { method: "POST", body: "{}" }).then(function (r) { return r.json(); }).then(render).catch(function () {}); }
+  $("arm").onclick = arm; $("stop").onclick = stop;
+
+  setInterval(function () {
+    var g = gamepad();
+    var v = joy.v || ((keys.u ? 1 : 0) - (keys.d ? 1 : 0)) || g.v;
+    var w = joy.w || ((keys.r ? 1 : 0) - (keys.l ? 1 : 0)) || g.w;
+    if (v || w) { sentZero = 0; post("/cmd", { v: v, w: w }).catch(function () {}); }
+    else if (sentZero < 3) { sentZero++; post("/cmd", { v: 0, w: 0 }).catch(function () {}); }
+  }, 100);
+
+  setInterval(function () {
+    fetch("/status").then(function (r) { return r.json(); }).then(function (s) { lastOk = Date.now(); render(s); }).catch(function () {});
+    if (Date.now() - lastOk > 2500) { $("msg").textContent = "Lost connection to the bot. It stops on its own."; $("state").className = "bad"; }
+  }, 700);
+})();
+</script>
+</body>
+</html>

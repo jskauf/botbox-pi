@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Display live encoder feedback and speed modes from botdrive."""
+
+import argparse
+import curses
+import json
+import time
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+CONFIG = Path.home() / "botdrive" / "config.json"
+STATUS_URL = "http://127.0.0.1/status"
+REFRESH_MS = 250
+
+
+def display_lines():
+    try:
+        with urlopen(STATUS_URL, timeout=0.8) as response:
+            state = json.load(response)
+    except (OSError, URLError, ValueError):
+        return [("Waiting for the drive service…", True)]
+
+    modes = state["levels"]
+    selected = state["level"]
+    try:
+        limits = json.loads(CONFIG.read_text())["speed_levels_rpm"]
+    except (OSError, ValueError, KeyError):
+        limits = []
+
+    if not state["online"]:
+        drive_state = "Offline"
+        wheels = ["—", "—"]
+    else:
+        if state.get("estop"):
+            drive_state = "E-stop"
+        else:
+            drive_state = "Armed" if state["armed"] else "Disarmed"
+        wheels = [f"{rpm:+d}" if rpm else "0" for rpm in state["rpm"]]
+
+    lines = [
+        (f"{modes[selected]} mode  ·  Drive {drive_state}", True),
+        ("", False),
+        ("Live wheel speed", True),
+        (f"  Left  {wheels[0]:>5} RPM    Right {wheels[1]:>5} RPM", False),
+        ("", False),
+        ("Saved speed limits per wheel", True),
+    ]
+    for index, mode in enumerate(modes):
+        current = index == selected
+        limit = f"{limits[index]} RPM" if index < len(limits) else "Unavailable"
+        marker = ">" if current else " "
+        lines.append((f"{marker} {mode:<9} {limit}", current))
+    return lines
+
+
+def monitor(screen):
+    curses.curs_set(0)
+    screen.timeout(REFRESH_MS)
+    while True:
+        lines = [("BOTBOX  /  WHEEL SPEED", True), ("", False)]
+        lines += display_lines()
+        lines += [("", False), (f"q Quit   ·   {time.strftime('%H:%M:%S')}", False)]
+        screen.erase()
+        height, width = screen.getmaxyx()
+        if width > 2:
+            for row, (line, bold) in enumerate(lines[:height - 1]):
+                screen.addnstr(row, 1, line, width - 2, curses.A_BOLD if bold else curses.A_NORMAL)
+        screen.refresh()
+        if screen.getch() in (ord("q"), ord("Q"), 27):
+            return
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="print one reading and exit")
+    if parser.parse_args().once:
+        for line, _ in display_lines():
+            print(line)
+    else:
+        try:
+            curses.wrapper(monitor)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

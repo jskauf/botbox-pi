@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+import json
+import os
+import re
+import subprocess
+import time
+
+DEVICE = 'wlan0'
+ENDPOINTS = ('https://connectivitycheck.gstatic.com/generate_204',
+             'https://cp.cloudflare.com/generate_204')
+
+
+def command(*args):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=45,
+                            env={**os.environ, 'LC_ALL': 'C'})
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def active():
+    return command('nmcli', '-g', 'GENERAL.CON-UUID', 'device', 'show', DEVICE)
+
+
+def online():
+    for url in ENDPOINTS:
+        status = command('curl', '--silent', '--noproxy', '*', '--interface', DEVICE,
+                         '--max-time', '5', '--output', '/dev/null',
+                         '--write-out', '%{http_code}', url)
+        if status == '204':
+            return True
+    return False
+
+
+def alternatives(current):
+    visible = command('nmcli', '-g', 'CONNECTIONS.AVAILABLE-CONNECTIONS',
+                      'device', 'show', DEVICE)
+    rows = command('nmcli', '-t', '-f', 'UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY',
+                   'connection', 'show')
+    choices = []
+    for row in rows.splitlines():
+        uid, kind, auto, priority = row.split(':')
+        if (uid != current and uid in visible and auto == 'yes'
+                and kind in ('wifi', '802-11-wireless')):
+            choices.append((int(priority), uid))
+    return [uid for _, uid in sorted(choices, reverse=True)]
+
+
+def activate(uid):
+    command('nmcli', '--wait', '25', 'connection', 'up', 'uuid', uid, 'ifname', DEVICE)
+    return active() == uid
+
+
+def switch(current):
+    choices = alternatives(current)
+    for uid in choices:
+        print('Trying Wi-Fi profile', uid, flush=True)
+        if activate(uid):
+            time.sleep(3)
+            if online() or online():
+                return
+    if choices and active() != current:
+        activate(current)
+
+
+def tailscale_status():
+    try:
+        state = json.loads(command('tailscale', 'status', '--json'))
+        return 'online' if (state.get('BackendState') == 'Running' and
+                            (state.get('Self') or {}).get('Online')) else 'offline'
+    except (ValueError, OSError):
+        return 'unavailable'
+
+
+def main():
+    last = ''
+    failures = 0
+    retry_after = 0
+    tail_status = None
+    while True:
+        current = active()
+        if current != last:
+            failures = 0
+            last = current
+        if re.fullmatch(r'[0-9a-f-]{36}', current):
+            failures = 0 if online() else failures + 1
+            if failures >= 3 and time.monotonic() >= retry_after and active() == current:
+                switch(current)
+                failures = 0
+                retry_after = time.monotonic() + 120
+        status = tailscale_status()
+        if status != tail_status:
+            print('Tailscale:', status, flush=True)
+            tail_status = status
+        time.sleep(20)
+
+
+if __name__ == '__main__':
+    main()

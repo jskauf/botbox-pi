@@ -1,0 +1,15 @@
+[Unit]
+Description=Enroll swope-bot in the urbotbox.com tailnet
+After=tailscaled.service NetworkManager.service
+Wants=tailscaled.service NetworkManager.service
+ConditionPathExists=/var/lib/tailscale/urbotbox-enrollment.key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/enroll-pi.py
+Restart=on-failure
+RestartSec=60s
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target

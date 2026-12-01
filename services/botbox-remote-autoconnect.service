@@ -1,0 +1,14 @@
+[Unit]
+Description=swope-bot: keep looking for the Game-pad remote and connect it whenever it is on
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+ExecStartPre=/bin/sleep 8
+ExecStart=/home/demobot/botdrive/remote_autoconnect.sh
+StandardInput=null
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

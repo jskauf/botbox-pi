@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""swope-bot drive service.
+
+One process owns the CAN bus to the ZLAC8015D wheel driver and takes drive
+commands from two places:
+  * a web page (phone/laptop joystick, keyboard, or a gamepad paired to the phone)
+  * a Bluetooth/USB gamepad paired directly to the Pi
+
+Safety rules built in:
+  * wheels only move while "armed" (Start on the page / Start on the remote)
+  * if commands stop arriving for CMD_TIMEOUT seconds the wheels are zeroed
+  * Stop from anyone always wins and disarms
+  * auto-disarm after IDLE_DISARM seconds standing still
+  * refuses to arm while the drive reports the external E-stop or a fault
+"""
+
+import json
+import os
+import struct
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import can
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+CFG = {
+    "port": 80,
+    "can_interface": "can0",
+    "node_id": 1,
+    "left_sign": 1,          # flip to -1 if the left wheel runs backwards
+    "right_sign": -1,        # wheels are mirrored, so one side is negative
+    "swap_turn": False,      # set true if left/right steering is reversed
+    "speed_levels_rpm": [20, 40, 70],
+    "speed_names": ["Slow", "Medium", "Fast"],
+    "turn_gain": 0.6,
+    "accel_rpm_per_s": 120,
+    # Remote paired to the Pi. An axis is its evdev name plus the direction that
+    # counts as positive, e.g. "ABS_X-" = pushing the stick toward X-minus.
+    "remote": {
+        "forward": "ABS_X-",     # this remote is held sideways: stick left = forward
+        "right": "ABS_Y-",
+        "stop": ["BTN_EAST"],       # swapped with the LED button 2026-11-25 (Momo); was BTN_NORTH
+        "arm": ["BTN_START", "BTN_MODE"],
+        "faster": ["BTN_WEST"],  # triangle on this remote
+        "slower": ["BTN_SOUTH"],  # X on this remote
+        "led": ["BTN_NORTH"],    # light switch (was BTN_EAST until the 2026-11-25 swap)
+    },
+    # NeoPixel strip, driven by led.py under robot-venv (pin and count are from
+    # the owner's led_cycle_V1.py test script).
+    "led": {
+        "python": "/home/demobot/robot-venv/bin/python",
+        "pin": "D5",
+        "count": 17,
+        "brightness": 0.4,
+        "colour": "Yellow",
+        "pattern": "solid",
+        "on_at_start": True,
+        "patterns": ["solid", "breathe", "blink", "chase", "rainbow"],
+        "colours": {
+            "Yellow": [255, 180, 0], "White": [255, 255, 255], "Red": [255, 0, 0],
+            "Orange": [255, 80, 0], "Green": [0, 255, 0], "Cyan": [0, 255, 255],
+            "Blue": [0, 0, 255], "Purple": [160, 0, 255], "Pink": [255, 40, 120],
+        },
+    },
+    "pin": "",               # empty = no PIN needed
+    "name": "swope-bot",
+}
+try:
+    with open(os.path.join(HERE, "config.json")) as fh:
+        CFG.update(json.load(fh))
+except FileNotFoundError:
+    pass
+
+CMD_TIMEOUT = 0.5
+IDLE_DISARM = 120.0
+OWNER_HOLD = 1.0
+TICK = 0.05
+
+
+class Zlac:
+    """Minimal CANopen SDO client for the ZLAC8015D (same frames as the BringUp scripts)."""
+
+    def __init__(self, channel, node_id, timeout=0.25):
+        self.tx_id = 0x600 + node_id
+        self.rx_id = 0x580 + node_id
+        self.node_id = node_id
+        self.timeout = timeout
+        self.bus = can.Bus(channel=channel, interface="socketcan")
+
+    def _wait(self, index_bytes, sub):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            r = self.bus.recv(timeout=max(0.0, deadline - time.monotonic()))
+            if r is None or r.arbitration_id != self.rx_id or len(r.data) < 4:
+                continue
+            if bytes(r.data[1:3]) != index_bytes or r.data[3] != sub:
+                continue
+            return bytes(r.data).ljust(8, b"\x00")
+        raise TimeoutError("drive did not answer")
+
+    def write(self, index, sub, data, command):
+        ib = struct.pack("<H", index)
+        payload = (bytes((command, ib[0], ib[1], sub)) + data).ljust(8, b"\x00")
+        self.bus.send(can.Message(arbitration_id=self.tx_id, data=payload, is_extended_id=False))
+        r = self._wait(ib, sub)
+        if r[0] == 0x80:
+            raise RuntimeError("drive rejected write 0x%04X (0x%08X)" % (index, struct.unpack("<I", r[4:8])[0]))
+
+    def read(self, index, sub):
+        ib = struct.pack("<H", index)
+        self.bus.send(can.Message(arbitration_id=self.tx_id,
+                                  data=bytes((0x40, ib[0], ib[1], sub, 0, 0, 0, 0)), is_extended_id=False))
+        r = self._wait(ib, sub)
+        if r[0] == 0x80:
+            raise RuntimeError("drive rejected read 0x%04X" % index)
+        return r[4:8]
+
+    def status(self):
+        raw = int.from_bytes(self.read(0x6041, 0), "little")
+        return raw & 0xFFFF, (raw >> 16) & 0xFFFF
+
+    def enable(self):
+        self.bus.send(can.Message(arbitration_id=0, data=bytes((0x01, self.node_id)), is_extended_id=False))
+        time.sleep(0.05)
+        self.write(0x6040, 0, struct.pack("<H", 0x0080), 0x2B)   # clear fault
+        time.sleep(0.05)
+        self.write(0x6060, 0, struct.pack("b", 3), 0x2F)         # profile velocity
+        time.sleep(0.05)
+        self.set_rpm(0, 0)
+        for cw in (0x0006, 0x0007, 0x000F):
+            self.write(0x6040, 0, struct.pack("<H", cw), 0x2B)
+            time.sleep(0.05)
+        left, right = self.status()
+        if (left | right) & 0x8000:
+            raise RuntimeError("E-stop button is pressed")
+        if (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27:
+            raise RuntimeError("drive would not enable (status %04X/%04X)" % (left, right))
+
+    def set_rpm(self, left, right):
+        self.write(0x60FF, 3, struct.pack("<hh", int(left), int(right)), 0x23)
+
+    def disable(self):
+        self.set_rpm(0, 0)
+        self.write(0x6040, 0, struct.pack("<H", 0x0006), 0x2B)
+
+
+class Controller(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock = threading.Lock()
+        self.want_armed = False
+        self.armed = False
+        self.v = 0.0
+        self.w = 0.0
+        self.cmd_t = 0.0
+        self.owner = None
+        self.owner_t = 0.0
+        self.level = 0
+        self.message = "starting"
+        self.online = False
+        self.volts = None
+        self.estop = False
+        self.fault = 0
+        self.cur = [0.0, 0.0]
+        self.actual = [0.0, 0.0]
+        self.remote = None
+
+    # ---- called from web / gamepad threads -------------------------------
+    def command(self, source, v, w):
+        now = time.monotonic()
+        v = max(-1.0, min(1.0, float(v)))
+        w = max(-1.0, min(1.0, float(w)))
+        active = abs(v) > 0.02 or abs(w) > 0.02
+        with self.lock:
+            free = self.owner is None or now - self.owner_t > OWNER_HOLD
+            if self.owner != source and not (free and active):
+                return self.owner == source
+            if active or self.owner == source:
+                if active:
+                    self.owner, self.owner_t = source, now
+                self.v, self.w, self.cmd_t = v, w, now
+            return True
+
+    def arm(self):
+        with self.lock:
+            self.want_armed = True
+            self.v = self.w = 0.0
+
+    def stop(self, why="stopped"):
+        with self.lock:
+            self.want_armed = False
+            self.v = self.w = 0.0
+            self.owner = None
+            self.message = why
+
+    def set_level(self, level):
+        with self.lock:
+            self.level = max(0, min(len(CFG["speed_levels_rpm"]) - 1, int(level)))
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "name": CFG["name"], "armed": self.armed, "online": self.online,
+                "estop": self.estop, "fault": self.fault, "volts": self.volts,
+                "level": self.level, "levels": CFG["speed_names"],
+                "message": self.message, "driver": self.owner,
+                "rpm": [round(x) for x in self.actual], "remote": self.remote,
+                "pin": bool(CFG["pin"]), "led": LED.snapshot(),
+            }
+
+    # ---- control loop ------------------------------------------------------
+    def run(self):
+        drive = None
+        last_send = last_poll = idle_since = 0.0
+        while True:
+            try:
+                if drive is None:
+                    drive = Zlac(CFG["can_interface"], CFG["node_id"])
+                    try:
+                        drive.disable()
+                    except Exception:
+                        pass
+                    self.cur = [0.0, 0.0]
+                now = time.monotonic()
+
+                if now - last_poll > 0.5:
+                    last_poll = now
+                    left, right = drive.status()
+                    volts = int.from_bytes(drive.read(0x2035, 0)[:2], "little") / 100.0
+                    fault = int.from_bytes(drive.read(0x603F, 0), "little")
+                    actual = [struct.unpack("<i", drive.read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+                    with self.lock:
+                        self.online = True
+                        self.volts = volts
+                        self.estop = bool((left | right) & 0x8000)
+                        self.fault = fault
+                        self.actual = [actual[0] * CFG["left_sign"], actual[1] * CFG["right_sign"]]
+                        if self.message in ("starting", "motor driver not answering"):
+                            self.message = "ready"
+                    if self.armed and (self.estop or (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27):
+                        self.stop("E-stop pressed" if self.estop else "motor driver dropped out")
+
+                with self.lock:
+                    want, v, w = self.want_armed, self.v, self.w
+                    fresh = now - self.cmd_t < CMD_TIMEOUT
+                    top = CFG["speed_levels_rpm"][self.level]
+
+                if want and not self.armed:
+                    try:
+                        drive.enable()
+                        self.armed = True
+                        idle_since = now
+                        with self.lock:
+                            self.message = "armed"
+                    except Exception as exc:
+                        self.stop(str(exc))
+                elif not want and self.armed:
+                    drive.disable()
+                    self.armed = False
+                    self.cur = [0.0, 0.0]
+
+                if self.armed:
+                    if not fresh:
+                        v = w = 0.0
+                    if CFG["swap_turn"]:
+                        w = -w
+                    w *= CFG["turn_gain"]
+                    left_t, right_t = v + w, v - w
+                    scale = max(1.0, abs(left_t), abs(right_t))
+                    target = [left_t / scale * top, right_t / scale * top]
+                    step = CFG["accel_rpm_per_s"] * TICK
+                    new = []
+                    for cur, tgt in zip(self.cur, target):
+                        if abs(tgt) < abs(cur) and cur * tgt >= 0:
+                            new.append(tgt)                       # slowing down: immediate
+                        else:
+                            new.append(cur + max(-step, min(step, tgt - cur)))
+                    if new != self.cur or now - last_send > 0.25:
+                        drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
+                        last_send = now
+                    self.cur = new
+                    if any(abs(x) > 0.5 for x in new):
+                        idle_since = now
+                    elif now - idle_since > IDLE_DISARM:
+                        self.stop("auto-stopped after standing still")
+                time.sleep(TICK)
+            except Exception as exc:
+                self.armed = False
+                self.cur = [0.0, 0.0]
+                with self.lock:
+                    self.online = False
+                    self.want_armed = False
+                    self.message = "motor driver not answering" if isinstance(exc, (TimeoutError, OSError, can.CanError)) else str(exc)
+                try:
+                    if drive is not None:
+                        drive.bus.shutdown()
+                except Exception:
+                    pass
+                drive = None
+                time.sleep(1.0)
+
+
+CTRL = Controller()
+
+
+class Led:
+    """On/off switch for the LED strip. Talks to the led.py helper over a pipe
+    and restarts the helper if it has died."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.on = False
+        self.pattern = CFG["led"]["pattern"]
+        self.colour = CFG["led"]["colour"]
+
+    def _send(self, line):
+        c = CFG["led"]
+        for _ in range(2):
+            try:
+                if self.proc is None or self.proc.poll() is not None:
+                    self.proc = subprocess.Popen(
+                        [c["python"], os.path.join(HERE, "led.py"), c["pin"], str(c["count"]), str(c["brightness"])],
+                        stdin=subprocess.PIPE, text=True)
+                self.proc.stdin.write(line + "\n")
+                self.proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                self.proc = None
+        return False
+
+    def set(self, on=None, pattern=None, colour=None):
+        c = CFG["led"]
+        with self.lock:
+            on = self.on if on is None else bool(on)
+            pattern = pattern if pattern in c["patterns"] else self.pattern
+            colour = colour if colour in c["colours"] else self.colour
+            line = "%s %d %d %d" % ((pattern,) + tuple(c["colours"][colour])) if on else "off"
+            if self._send(line):
+                self.on, self.pattern, self.colour = on, pattern, colour
+
+    def toggle(self):
+        self.set(on=not self.on)
+
+    def snapshot(self):
+        c = CFG["led"]
+        return {"on": self.on, "pattern": self.pattern, "colour": self.colour,
+                "patterns": c["patterns"], "colours": c["colours"]}
+
+
+LED = Led()
+
+
+def gamepad_loop():
+    """Drive from a gamepad paired to the Pi. Left stick or d-pad drives,
+    Start arms, A stops, B faster, X slower."""
+    try:
+        import evdev
+        from evdev import ecodes as e
+    except ImportError:
+        return
+    rc = CFG["remote"]
+    arm_keys = {getattr(e, n) for n in rc["arm"]}
+    stop_keys = {getattr(e, n) for n in rc["stop"]}
+    up_keys = {getattr(e, n) for n in rc["faster"]}
+    down_keys = {getattr(e, n) for n in rc["slower"]}
+    led_keys = {getattr(e, n) for n in rc.get("led", [])}
+    hats = {"ABS_X": "ABS_HAT0X", "ABS_Y": "ABS_HAT0Y"}
+
+    def axis(spec):
+        name, sign = spec[:-1], (-1.0 if spec.endswith("-") else 1.0)
+        return getattr(e, name), getattr(e, hats.get(name, name)), sign
+
+    fwd_axis, fwd_hat, fwd_sign = axis(rc["forward"])
+    turn_axis, turn_hat, turn_sign = axis(rc["right"])
+    while True:
+        dev = None
+        for path in evdev.list_devices():
+            try:
+                d = evdev.InputDevice(path)
+                caps = d.capabilities()
+                if e.EV_ABS in caps and e.BTN_SOUTH in caps.get(e.EV_KEY, []):
+                    dev = d
+                    break
+                d.close()
+            except OSError:
+                continue
+        if dev is None:
+            with CTRL.lock:
+                CTRL.remote = None
+            time.sleep(2.0)
+            continue
+        with CTRL.lock:
+            CTRL.remote = dev.name
+        info = {code: ai for code, ai in dev.capabilities().get(e.EV_ABS, [])}
+        axes = {}
+
+        def norm(code):
+            ai = info.get(code)
+            if ai is None or code not in axes:
+                return 0.0
+            mid = (ai.max + ai.min) / 2.0
+            half = (ai.max - ai.min) / 2.0 or 1.0
+            x = (axes[code] - mid) / half
+            return 0.0 if abs(x) < 0.15 else x
+
+        try:
+            while True:
+                ev = dev.read_one()
+                while ev is not None:
+                    if ev.type == e.EV_ABS:
+                        axes[ev.code] = ev.value
+                    elif ev.type == e.EV_KEY and ev.value == 1:
+                        if ev.code in stop_keys:
+                            CTRL.stop("stopped from remote")
+                        elif ev.code in arm_keys:
+                            CTRL.arm()
+                        elif ev.code in up_keys:
+                            CTRL.set_level(CTRL.level + 1)
+                        elif ev.code in down_keys:
+                            CTRL.set_level(CTRL.level - 1)
+                        elif ev.code in led_keys:
+                            LED.toggle()
+                    ev = dev.read_one()
+                v = fwd_sign * (norm(fwd_axis) or norm(fwd_hat))
+                w = turn_sign * (norm(turn_axis) or norm(turn_hat))
+                CTRL.command("remote", v, w)
+                time.sleep(0.05)
+        except OSError:
+            CTRL.command("remote", 0, 0)
+            time.sleep(1.0)
+
+
+with open(os.path.join(HERE, "page.html"), "rb") as fh:
+    PAGE = fh.read()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/status":
+            self._send(200, CTRL.snapshot())
+        elif self.path.split("?")[0] in ("/", "/index.html"):
+            self._send(200, PAGE, "text/html; charset=utf-8")
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(n) or b"{}") if n < 4096 else {}
+        except (ValueError, json.JSONDecodeError):
+            return self._send(400, {"error": "bad request"})
+        if self.path == "/stop":                      # stop never needs a PIN
+            CTRL.stop("stopped")
+            return self._send(200, CTRL.snapshot())
+        if CFG["pin"] and str(data.get("pin", "")) != str(CFG["pin"]):
+            return self._send(403, {"error": "wrong PIN"})
+        if self.path == "/cmd":
+            mine = CTRL.command("web:" + str(data.get("id", "?"))[:12], data.get("v", 0), data.get("w", 0))
+            snap = CTRL.snapshot()
+            snap["mine"] = mine
+            return self._send(200, snap)
+        if self.path == "/arm":
+            CTRL.arm()
+        elif self.path == "/speed":
+            CTRL.set_level(data.get("level", 0))
+        elif self.path == "/led":
+            LED.set(data.get("on"), data.get("pattern"), data.get("colour"))
+        else:
+            return self._send(404, {"error": "not found"})
+        self._send(200, CTRL.snapshot())
+
+
+def main():
+    CTRL.start()
+    if CFG["led"].get("on_at_start"):
+        LED.set(on=True)
+    threading.Thread(target=gamepad_loop, daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", CFG["port"]), Handler)
+    server.daemon_threads = True
+    try:
+        server.serve_forever()
+    finally:
+        CTRL.stop("service stopping")
+        time.sleep(0.3)
+
+
+if __name__ == "__main__":
+    main()
