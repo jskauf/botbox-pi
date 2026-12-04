@@ -10,7 +10,7 @@ Safety rules built in:
   * wheels only move while "armed" (Start on the page / Start on the remote)
   * if commands stop arriving for CMD_TIMEOUT seconds the wheels are zeroed
   * Stop from anyone always wins and disarms
-  * auto-disarm after IDLE_DISARM seconds standing still
+  * gamepad and standard web arms expire after IDLE_DISARM seconds standing still
   * refuses to arm while the drive reports the external E-stop or a fault
 """
 
@@ -152,6 +152,7 @@ class Controller(threading.Thread):
         super().__init__(daemon=True)
         self.lock = threading.Lock()
         self.want_armed = False
+        self.web_arm_session = None
         self.armed = False
         self.v = 0.0
         self.w = 0.0
@@ -166,6 +167,8 @@ class Controller(threading.Thread):
         self.fault = 0
         self.cur = [0.0, 0.0]
         self.actual = [0.0, 0.0]
+        self.rpm_stamp_ms = None
+        self.rpm_sample_id = 0
         self.remote = None
 
     # ---- called from web / gamepad threads -------------------------------
@@ -184,14 +187,22 @@ class Controller(threading.Thread):
                 self.v, self.w, self.cmd_t = v, w, now
             return True
 
-    def arm(self):
+    def arm(self, *, dashboard=False):
         with self.lock:
+            if dashboard:
+                if self.web_arm_session is None:
+                    self.web_arm_session = str(time.monotonic_ns())
+                if self.want_armed:
+                    return
             self.want_armed = True
             self.v = self.w = 0.0
 
-    def stop(self, why="stopped"):
+    def stop(self, why="stopped", *, idle=False):
         with self.lock:
+            if idle and self.web_arm_session is not None:
+                return
             self.want_armed = False
+            self.web_arm_session = None
             self.v = self.w = 0.0
             self.owner = None
             self.message = why
@@ -207,7 +218,10 @@ class Controller(threading.Thread):
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
                 "message": self.message, "driver": self.owner,
-                "rpm": [round(x) for x in self.actual], "remote": self.remote,
+                "rpm": [round(x) for x in self.actual],
+                "web_arm_session": self.web_arm_session,
+                "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
+                "remote": self.remote,
                 "pin": bool(CFG["pin"]), "led": LED.snapshot(),
             }
 
@@ -232,15 +246,18 @@ class Controller(threading.Thread):
                     volts = int.from_bytes(drive.read(0x2035, 0)[:2], "little") / 100.0
                     fault = int.from_bytes(drive.read(0x603F, 0), "little")
                     actual = [struct.unpack("<i", drive.read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+                    rpm_stamp_ms = time.time_ns() // 1_000_000
                     with self.lock:
                         self.online = True
                         self.volts = volts
                         self.estop = bool((left | right) & 0x8000)
                         self.fault = fault
                         self.actual = [actual[0] * CFG["left_sign"], actual[1] * CFG["right_sign"]]
+                        self.rpm_stamp_ms = rpm_stamp_ms
+                        self.rpm_sample_id += 1
                         if self.message in ("starting", "motor driver not answering"):
                             self.message = "ready"
-                    if self.armed and (self.estop or (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27):
+                    if self.armed and (self.estop or self.fault or (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27):
                         self.stop("E-stop pressed" if self.estop else "motor driver dropped out")
 
                 with self.lock:
@@ -284,8 +301,8 @@ class Controller(threading.Thread):
                     self.cur = new
                     if any(abs(x) > 0.5 for x in new):
                         idle_since = now
-                    elif now - idle_since > IDLE_DISARM:
-                        self.stop("auto-stopped after standing still")
+                    elif now - idle_since > IDLE_DISARM and self.web_arm_session is None:
+                        self.stop("auto-stopped after standing still", idle=True)
                 time.sleep(TICK)
             except Exception as exc:
                 self.armed = False
@@ -293,6 +310,7 @@ class Controller(threading.Thread):
                 with self.lock:
                     self.online = False
                     self.want_armed = False
+                    self.web_arm_session = None
                     self.message = "motor driver not answering" if isinstance(exc, (TimeoutError, OSError, can.CanError)) else str(exc)
                 try:
                     if drive is not None:
@@ -479,7 +497,7 @@ class Handler(BaseHTTPRequestHandler):
             snap["mine"] = mine
             return self._send(200, snap)
         if self.path == "/arm":
-            CTRL.arm()
+            CTRL.arm(dashboard=self.client_address[0] == "127.0.0.1" and data.get("dashboard") is True)
         elif self.path == "/speed":
             CTRL.set_level(data.get("level", 0))
         elif self.path == "/led":
