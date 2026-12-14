@@ -10,7 +10,7 @@ Safety rules built in:
   * wheels only move while "armed" (Start on the page / Start on the remote)
   * if commands stop arriving for CMD_TIMEOUT seconds the wheels are zeroed
   * Stop from anyone always wins and disarms
-  * gamepad and standard web arms expire after IDLE_DISARM seconds standing still
+  * auto-disarm after IDLE_DISARM seconds standing still
   * refuses to arm while the drive reports the external E-stop or a fault
 """
 
@@ -40,13 +40,18 @@ CFG = {
     # Remote paired to the Pi. An axis is its evdev name plus the direction that
     # counts as positive, e.g. "ABS_X-" = pushing the stick toward X-minus.
     "remote": {
-        "forward": "ABS_X-",     # this remote is held sideways: stick left = forward
-        "right": "ABS_Y-",
-        "stop": ["BTN_EAST"],       # swapped with the LED button 2026-11-25 (Momo); was BTN_NORTH
-        "arm": ["BTN_START", "BTN_MODE"],
-        "faster": ["BTN_WEST"],  # triangle on this remote
-        "slower": ["BTN_SOUTH"],  # X on this remote
-        "led": ["BTN_NORTH"],    # light switch (was BTN_EAST until the 2026-11-25 swap)
+        # 8BitDo Micro in Switch mode ("Pro Controller", hid-nintendo), held upright.
+        # Layout chosen by Momo 2026-12-11. Face-button codes assume hid-nintendo's
+        # positional mapping (Y = left button = BTN_WEST, X = top = BTN_NORTH,
+        # B = bottom = BTN_SOUTH) - confirm by pressing before trusting Y as stop.
+        "forward": "ABS_X-",     # Momo holds it rotated (2026-12-11): d-pad LEFT = forward, right = back
+        "right": "ABS_Y-",       # d-pad UP = turn right, down = turn left
+        "stop": ["BTN_WEST"],    # Y = stop
+        "arm": ["BTN_START", "BTN_MODE"],  # + (Start) or Home arms
+        "faster": ["BTN_NORTH"], # X = faster
+        "slower": ["BTN_SOUTH"], # B = slower
+        "led": ["BTN_TL"],       # L = lights on/off
+        "led_next": ["BTN_TL2"], # L2 (ZL) = next light colour
     },
     # NeoPixel strip, driven by led.py under robot-venv (pin and count are from
     # the owner's led_cycle_V1.py test script).
@@ -167,9 +172,9 @@ class Controller(threading.Thread):
         self.fault = 0
         self.cur = [0.0, 0.0]
         self.actual = [0.0, 0.0]
+        self.remote = None
         self.rpm_stamp_ms = None
         self.rpm_sample_id = 0
-        self.remote = None
 
     # ---- called from web / gamepad threads -------------------------------
     def command(self, source, v, w):
@@ -189,18 +194,14 @@ class Controller(threading.Thread):
 
     def arm(self, *, dashboard=False):
         with self.lock:
-            if dashboard:
-                if self.web_arm_session is None:
-                    self.web_arm_session = str(time.monotonic_ns())
-                if self.want_armed:
-                    return
+            # Bind a dashboard tab to this arm cycle. Stop and idle expiry revoke it.
+            if dashboard and self.web_arm_session is None:
+                self.web_arm_session = str(time.monotonic_ns())
             self.want_armed = True
             self.v = self.w = 0.0
 
-    def stop(self, why="stopped", *, idle=False):
+    def stop(self, why="stopped"):
         with self.lock:
-            if idle and self.web_arm_session is not None:
-                return
             self.want_armed = False
             self.web_arm_session = None
             self.v = self.w = 0.0
@@ -218,8 +219,8 @@ class Controller(threading.Thread):
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
                 "message": self.message, "driver": self.owner,
-                "rpm": [round(x) for x in self.actual],
                 "web_arm_session": self.web_arm_session,
+                "rpm": [round(x) for x in self.actual],
                 "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
                 "remote": self.remote,
                 "pin": bool(CFG["pin"]), "led": LED.snapshot(),
@@ -301,8 +302,8 @@ class Controller(threading.Thread):
                     self.cur = new
                     if any(abs(x) > 0.5 for x in new):
                         idle_since = now
-                    elif now - idle_since > IDLE_DISARM and self.web_arm_session is None:
-                        self.stop("auto-stopped after standing still", idle=True)
+                    elif now - idle_since > IDLE_DISARM:
+                        self.stop("auto-stopped after standing still")
                 time.sleep(TICK)
             except Exception as exc:
                 self.armed = False
@@ -363,6 +364,11 @@ class Led:
     def toggle(self):
         self.set(on=not self.on)
 
+    def next_colour(self):
+        names = list(CFG["led"]["colours"])
+        i = names.index(self.colour) if self.colour in names else -1
+        self.set(on=True, colour=names[(i + 1) % len(names)])
+
     def snapshot(self):
         c = CFG["led"]
         return {"on": self.on, "pattern": self.pattern, "colour": self.colour,
@@ -373,8 +379,8 @@ LED = Led()
 
 
 def gamepad_loop():
-    """Drive from a gamepad paired to the Pi. Left stick or d-pad drives,
-    Start arms, A stops, B faster, X slower."""
+    """Drive from a gamepad paired to the Pi. Left stick or d-pad drives;
+    which buttons arm/stop/change speed/lights is set in CFG["remote"]."""
     try:
         import evdev
         from evdev import ecodes as e
@@ -386,6 +392,7 @@ def gamepad_loop():
     up_keys = {getattr(e, n) for n in rc["faster"]}
     down_keys = {getattr(e, n) for n in rc["slower"]}
     led_keys = {getattr(e, n) for n in rc.get("led", [])}
+    led_next_keys = {getattr(e, n) for n in rc.get("led_next", [])}
     hats = {"ABS_X": "ABS_HAT0X", "ABS_Y": "ABS_HAT0Y"}
 
     def axis(spec):
@@ -442,6 +449,8 @@ def gamepad_loop():
                             CTRL.set_level(CTRL.level - 1)
                         elif ev.code in led_keys:
                             LED.toggle()
+                        elif ev.code in led_next_keys:
+                            LED.next_colour()
                     ev = dev.read_one()
                 v = fwd_sign * (norm(fwd_axis) or norm(fwd_hat))
                 w = turn_sign * (norm(turn_axis) or norm(turn_hat))

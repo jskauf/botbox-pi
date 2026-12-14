@@ -4,10 +4,10 @@
 # is the safety net: whenever the remote's input device is missing it makes sure the
 # ONBOARD Bluetooth adapter is powered (hci numbers swap between boots, so it is
 # picked by address) and asks it to connect. It never pairs anything new.
-M=AA:AA:0D:04:2F:D1      # Game-pad
+M=E4:17:D8:6D:79:AB      # 8BitDo Micro (shows as Pro Controller), paired 2026-12-11
 C=2C:CF:67:98:24:01      # onboard adapter (the USB Wi-Fi dongle's adapter stays off)
 log() { echo "$(date +%T) $*"; }
-up() { grep -q 'Name="Game-pad"' /proc/bus/input/devices; }
+up() { grep -q 'Name="Pro Controller"' /proc/bus/input/devices; }
 was_up=0
 while true; do
   if up; then
