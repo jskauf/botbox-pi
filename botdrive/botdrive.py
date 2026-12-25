@@ -15,8 +15,10 @@ Safety rules built in:
 """
 
 import json
+import math
 import os
 import struct
+import socket
 import subprocess
 import threading
 import time
@@ -83,12 +85,28 @@ CMD_TIMEOUT = 0.5
 IDLE_DISARM = 120.0
 OWNER_HOLD = 1.0
 TICK = 0.05
+SCAN_LIMIT = 48.0
+MAX_LOOP_GAP = 0.45
+WHEEL_INTERVAL = 0.10
+STATUS_INTERVAL = 0.50
+SDO_TIMEOUT = 0.25
+
+def watchdog_tick():
+    # Only completed control iterations can keep the service alive.
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address and os.environ.get("WATCHDOG_USEC"):
+        if address.startswith("@"):
+            address = chr(0) + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(.02)
+            sock.sendto(b"WATCHDOG=1", address)
+
 
 
 class Zlac:
     """Minimal CANopen SDO client for the ZLAC8015D (same frames as the BringUp scripts)."""
 
-    def __init__(self, channel, node_id, timeout=0.25):
+    def __init__(self, channel, node_id, timeout=SDO_TIMEOUT):
         self.tx_id = 0x600 + node_id
         self.rx_id = 0x580 + node_id
         self.node_id = node_id
@@ -175,25 +193,123 @@ class Controller(threading.Thread):
         self.remote = None
         self.rpm_stamp_ms = None
         self.rpm_sample_id = 0
+        self.scan_deadline = None
+        self.stop_pending = True
+        self.stopped = threading.Event()
+        self.rpm_at = self.last_poll = self.last_wheels = None
+        self.follow = None
+        self.follow_seq = -1
+        self.follow_deadline = None
+        self.used_follows = set()
+        self.brake_generation = self.brake_sent = 0
+
+    def _brake_locked(self):
+        # A newer command may arrive before the next 50 ms motor tick. Still
+        # require a zero output before a different speed or owner takes over.
+        if self.armed and (self.v or self.w or any(self.cur)):
+            self.brake_generation += 1
+        self.v = self.w = 0.0
+        if self.follow is not None:
+            self.follow = self.follow_deadline = self.owner = None
+            self.follow_seq = -1
+
+    def _expire_locked(self, now):
+        if self.follow is not None:
+            if now - self.cmd_t >= CMD_TIMEOUT:
+                self._brake_locked()
+            elif now >= self.follow_deadline:
+                # A frame deadline ends motion, not the operator's session.
+                self.v = self.w = 0.0
+
+    def follow_command(self, source, data):
+        """Pi-only sequenced lease. Acquisition cannot itself move the robot."""
+        token = data.get("follow")
+        if not isinstance(token, str) or not 0 < len(token) <= 128:
+            return False
+        v, w = data.get("v"), data.get("w")
+        with self.lock:
+            now = time.monotonic()
+            self._expire_locked(now)
+            if not self.web_arm_session or self.web_arm_session != data.get("arm_session"):
+                return False
+            matching = self.follow == token and self.owner == source
+            # Revocation wins even when a deadline elapsed or packets crossed.
+            # Retire tokens cancelled before their start request was delivered.
+            if data.get("end_follow") is True:
+                if self.follow == token and not matching:
+                    return False
+                self.used_follows.add(token)
+                if matching:
+                    self._brake_locked()
+                return True
+            if (not self.want_armed or not self.armed or self.stop_pending or
+                    not self.online or self.estop or self.fault or self.scan_deadline is not None
+                    or self.level != 1 or CFG["speed_levels_rpm"][1] != 40 or CFG["turn_gain"] != .6):
+                return False
+            start = data.get("start_follow", False)
+            seq = data.get("seq")
+            deadline = data.get("deadline_ms")
+            if (type(start) is not bool or type(seq) is not int or seq < 0 or
+                    (not start and (not matching or seq <= self.follow_seq))):
+                return False
+            if start:
+                if (v != 0 or w != 0 or seq != 0 or self.follow is not None or
+                        token in self.used_follows or any(self.actual) or any(self.cur) or
+                        self.rpm_at is None or not 0 <= now - self.rpm_at <= .35 or
+                        ((self.v or self.w) and now - self.cmd_t < CMD_TIMEOUT) or
+                        (self.owner not in (None, source) and now - self.owner_t <= OWNER_HOLD)):
+                    return False
+            else:
+                # Never apply an older packet after observing a newer stale one.
+                self.follow_seq = seq
+            if (type(deadline) not in (float, int) or not now*1000 < deadline <= (now+CMD_TIMEOUT)*1000 or
+                    type(v) not in (int,float) or type(w) not in (int,float) or
+                    not 0 <= v <= .52 or not abs(w) <= .625 or v + .6*abs(w) > .520000001):
+                if matching:
+                    self.v = self.w = 0.0
+                return False
+            if start:
+                self.used_follows.add(token)
+                self.follow = token
+            self.follow_seq = seq
+            self.follow_deadline = deadline / 1000
+            self.v, self.w, self.cmd_t = v, w, now
+            self.owner, self.owner_t = source, now
+            return True
 
     # ---- called from web / gamepad threads -------------------------------
     def command(self, source, v, w):
-        now = time.monotonic()
+        if not all(type(x) in (int, float) and math.isfinite(x) for x in (v, w)):
+            return False
         v = max(-1.0, min(1.0, float(v)))
         w = max(-1.0, min(1.0, float(w)))
         active = abs(v) > 0.02 or abs(w) > 0.02
         with self.lock:
+            now = time.monotonic()
+            self._expire_locked(now)
+            if self.stop_pending or not self.want_armed:
+                return False
             free = self.owner is None or now - self.owner_t > OWNER_HOLD
             if self.owner != source and not (free and active):
                 return self.owner == source
             if active or self.owner == source:
+                if self.follow is not None:
+                    self._brake_locked()
                 if active:
                     self.owner, self.owner_t = source, now
                 self.v, self.w, self.cmd_t = v, w, now
             return True
 
-    def arm(self, *, dashboard=False):
+    def arm(self, *, dashboard=False, scan=False):
         with self.lock:
+            if self.stop_pending or not self.online or self.estop or self.fault:
+                return False
+            if self.scan_deadline is not None or (scan and (self.armed or self.want_armed)):
+                return False
+            self._brake_locked()
+            self.stopped.clear()
+            if scan:
+                self.scan_deadline = time.monotonic() + SCAN_LIMIT
             # Bind a dashboard tab to this arm cycle. Stop and idle expiry revoke it.
             if dashboard and self.web_arm_session is None:
                 self.web_arm_session = str(time.monotonic_ns())
@@ -202,23 +318,34 @@ class Controller(threading.Thread):
 
     def stop(self, why="stopped"):
         with self.lock:
+            self._brake_locked()
+            self.used_follows.clear()
             self.want_armed = False
             self.web_arm_session = None
             self.v = self.w = 0.0
             self.owner = None
+            self.scan_deadline = None
+            self.stop_pending = True
+            self.stopped.clear()
             self.message = why
 
     def set_level(self, level):
         with self.lock:
-            self.level = max(0, min(len(CFG["speed_levels_rpm"]) - 1, int(level)))
+            level = max(0, min(len(CFG["speed_levels_rpm"]) - 1, int(level)))
+            if self.level != level:
+                self._brake_locked()
+                self.level = level
 
     def snapshot(self):
         with self.lock:
+            now = time.monotonic()
+            self._expire_locked(now)
             return {
                 "name": CFG["name"], "armed": self.armed, "online": self.online,
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
-                "message": self.message, "driver": self.owner,
+                "message": self.message, "driver": self.owner if now-self.owner_t <= OWNER_HOLD else None,
+                "follow_capable": True, "follow_active": self.follow is not None,
                 "web_arm_session": self.web_arm_session,
                 "rpm": [round(x) for x in self.actual],
                 "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
@@ -226,62 +353,120 @@ class Controller(threading.Thread):
                 "pin": bool(CFG["pin"]), "led": LED.snapshot(),
             }
 
+    def _send_output(self, drive, new, stamp, last_send):
+        # Recheck after potentially slow feedback reads, just before CAN I/O.
+        # Do not hold the state lock across a driver transaction.
+        with self.lock:
+            now = time.monotonic()
+            self._expire_locked(now)
+            barrier = self.brake_generation
+            braking = barrier != self.brake_sent
+            if (braking or not self.want_armed or now - stamp >= CMD_TIMEOUT or
+                    (self.scan_deadline is not None and now >= self.scan_deadline) or
+                    (self.v == self.w == 0) or stamp != self.cmd_t):
+                new = [0.0, 0.0]
+        if braking or new != self.cur or now - last_send > .25:
+            drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
+            last_send = now
+        with self.lock:
+            self.brake_sent = barrier
+            self.cur = new
+        return last_send
+
+    def _poll_feedback(self, drive, now, last_tick):
+        confirming = self.stop_pending and not self.armed
+        full_status = confirming or self.last_poll is None or now - self.last_poll >= STATUS_INTERVAL
+        if not full_status and (not self.armed or now - self.last_wheels < WHEEL_INTERVAL):
+            return
+        if self.armed and now - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
+            raise TimeoutError("Drive feedback delayed")
+        self.last_wheels = now
+        left, right = drive.status()
+        # Keep the original slow health poll. While armed, sample
+        # the status word and wheel pair more often on this same
+        # CAN thread. Never stack several transport timeout windows.
+        def read(index, sub):
+            if self.armed and time.monotonic() - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
+                raise TimeoutError("Drive feedback delayed")
+            return drive.read(index, sub)
+        if full_status:
+            self.last_poll = now
+            volts = int.from_bytes(read(0x2035, 0)[:2], "little") / 100.0
+            fault = int.from_bytes(read(0x603F, 0), "little")
+        rpm_stamp_ms = time.time_ns() // 1_000_000
+        rpm_at = time.monotonic()
+        actual = [struct.unpack("<i", read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+        with self.lock:
+            self.online = True
+            if full_status:
+                self.volts = volts
+                self.fault = fault
+            self.estop = bool((left | right) & 0x8000)
+            self.actual = [actual[0] * CFG["left_sign"], actual[1] * CFG["right_sign"]]
+            self.rpm_stamp_ms = rpm_stamp_ms
+            self.rpm_at = rpm_at
+            self.rpm_sample_id += 1
+            if confirming and not self.want_armed:
+                disabled = all((word & 4) == 0 for word in (left, right))
+                if disabled and actual == [0.0, 0.0]:
+                    self.stop_pending = False
+                    self.stopped.set()
+                elif not disabled:
+                    raise RuntimeError("Disable not confirmed")
+            if self.message in ("starting", "motor driver not answering"):
+                self.message = "ready"
+        if self.armed and (self.estop or self.fault or (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27):
+            self.stop("E-stop pressed" if self.estop else "motor driver dropped out")
+
     # ---- control loop ------------------------------------------------------
     def run(self):
         drive = None
-        last_send = last_poll = idle_since = 0.0
+        last_send = idle_since = 0.0
+        last_tick = time.monotonic()
         while True:
             try:
                 if drive is None:
                     drive = Zlac(CFG["can_interface"], CFG["node_id"])
-                    try:
-                        drive.disable()
-                    except Exception:
-                        pass
+                    drive.disable()
                     self.cur = [0.0, 0.0]
                 now = time.monotonic()
-
-                if now - last_poll > 0.5:
-                    last_poll = now
-                    left, right = drive.status()
-                    volts = int.from_bytes(drive.read(0x2035, 0)[:2], "little") / 100.0
-                    fault = int.from_bytes(drive.read(0x603F, 0), "little")
-                    actual = [struct.unpack("<i", drive.read(0x606C, s))[0] / 10.0 for s in (1, 2)]
-                    rpm_stamp_ms = time.time_ns() // 1_000_000
-                    with self.lock:
-                        self.online = True
-                        self.volts = volts
-                        self.estop = bool((left | right) & 0x8000)
-                        self.fault = fault
-                        self.actual = [actual[0] * CFG["left_sign"], actual[1] * CFG["right_sign"]]
-                        self.rpm_stamp_ms = rpm_stamp_ms
-                        self.rpm_sample_id += 1
-                        if self.message in ("starting", "motor driver not answering"):
-                            self.message = "ready"
-                    if self.armed and (self.estop or self.fault or (left & 0x6F) != 0x27 or (right & 0x6F) != 0x27):
-                        self.stop("E-stop pressed" if self.estop else "motor driver dropped out")
-
-                with self.lock:
-                    want, v, w = self.want_armed, self.v, self.w
-                    fresh = now - self.cmd_t < CMD_TIMEOUT
-                    top = CFG["speed_levels_rpm"][self.level]
-
-                if want and not self.armed:
-                    try:
-                        drive.enable()
-                        self.armed = True
-                        idle_since = now
-                        with self.lock:
-                            self.message = "armed"
-                    except Exception as exc:
-                        self.stop(str(exc))
-                elif not want and self.armed:
+                if self.stop_pending and self.armed:
                     drive.disable()
                     self.armed = False
                     self.cur = [0.0, 0.0]
+                self._poll_feedback(drive, now, last_tick)
 
+                # Polling and enabling can block. Never reuse a pre-I/O timestamp.
+                now = time.monotonic()
+                if self.armed and now - last_tick > MAX_LOOP_GAP:
+                    self.stop("Drive loop delayed")
+                with self.lock:
+                    want = self.want_armed
+                if want and not self.armed:
+                    drive.enable()
+                    self.armed = True
+                    idle_since = time.monotonic()
+                    with self.lock:
+                        if self.want_armed:
+                            self.message = "armed"
+                now = time.monotonic()
+                with self.lock:
+                    expired = self.scan_deadline is not None and (
+                        now >= self.scan_deadline or
+                        (self.w != 0 and now - self.cmd_t >= CMD_TIMEOUT))
+                if expired:
+                    self.stop("Scan deadline expired")
+                with self.lock:
+                    self._expire_locked(time.monotonic())
+                    want, v, w = self.want_armed, self.v, self.w
+                    stamp = self.cmd_t
+                    top = CFG["speed_levels_rpm"][self.level]
+                if not want and self.armed:
+                    drive.disable()
+                    self.armed = False
+                    self.cur = [0.0, 0.0]
                 if self.armed:
-                    if not fresh:
+                    if now - stamp >= CMD_TIMEOUT:
                         v = w = 0.0
                     if CFG["swap_turn"]:
                         w = -w
@@ -296,16 +481,27 @@ class Controller(threading.Thread):
                             new.append(tgt)                       # slowing down: immediate
                         else:
                             new.append(cur + max(-step, min(step, tgt - cur)))
-                    if new != self.cur or now - last_send > 0.25:
-                        drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
-                        last_send = now
-                    self.cur = new
-                    if any(abs(x) > 0.5 for x in new):
+                    last_send = self._send_output(drive, new, stamp, last_send)
+                    if any(abs(x) > 0.5 for x in self.cur):
                         idle_since = now
                     elif now - idle_since > IDLE_DISARM:
                         self.stop("auto-stopped after standing still")
+                watchdog_tick()
+                last_tick = time.monotonic()
                 time.sleep(TICK)
             except Exception as exc:
+                # Revoke ownership and attempt both outputs even if the first fails.
+                self.stop("Drive I/O fault")
+                print("Drive loop fault:", repr(exc), flush=True)
+                if drive is not None:
+                    try:
+                        drive.set_rpm(0, 0)
+                    except Exception as error:
+                        print("Zero output failed:", repr(error), flush=True)
+                    try:
+                        drive.write(0x6040, 0, struct.pack("<H", 6), 0x2B)
+                    except Exception as error:
+                        print("Disable failed:", repr(error), flush=True)
                 self.armed = False
                 self.cur = [0.0, 0.0]
                 with self.lock:
@@ -319,7 +515,8 @@ class Controller(threading.Thread):
                 except Exception:
                     pass
                 drive = None
-                time.sleep(1.0)
+                # Without a successful tick systemd also runs ExecStopPost.
+                time.sleep(.1)
 
 
 CTRL = Controller()
@@ -497,16 +694,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "bad request"})
         if self.path == "/stop":                      # stop never needs a PIN
             CTRL.stop("stopped")
-            return self._send(200, CTRL.snapshot())
+            confirmed = CTRL.stopped.wait(.22)
+            snap = CTRL.snapshot()
+            if not confirmed or snap["armed"] or not snap["online"] or snap["rpm"] != [0, 0]:
+                return self._send(503, {"error": "Stop not confirmed"})
+            return self._send(200, snap)
         if CFG["pin"] and str(data.get("pin", "")) != str(CFG["pin"]):
             return self._send(403, {"error": "wrong PIN"})
         if self.path == "/cmd":
-            mine = CTRL.command("web:" + str(data.get("id", "?"))[:12], data.get("v", 0), data.get("w", 0))
+            source = "web:" + str(data.get("id", "?"))[:12]
+            if any(k in data for k in ("follow", "start_follow", "end_follow")):
+                if self.client_address[0] != "127.0.0.1":
+                    return self._send(403, {"error": "Follow commands require the local dashboard"})
+                mine = CTRL.follow_command(source, data)
+            else:
+                mine = CTRL.command(source, data.get("v", 0), data.get("w", 0))
             snap = CTRL.snapshot()
             snap["mine"] = mine
             return self._send(200, snap)
         if self.path == "/arm":
-            CTRL.arm(dashboard=self.client_address[0] == "127.0.0.1" and data.get("dashboard") is True)
+            local = self.client_address[0] == "127.0.0.1"
+            # The deployed map sweep sends a local empty arm request.
+            if CTRL.arm(dashboard=local and data.get("dashboard") is True,
+                        scan=local and data == {}) is False:
+                return self._send(409, {"error": "Drive not ready"})
         elif self.path == "/speed":
             CTRL.set_level(data.get("level", 0))
         elif self.path == "/led":

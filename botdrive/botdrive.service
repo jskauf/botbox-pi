@@ -4,6 +4,10 @@ After=can0.service network.target bluetooth.service
 Wants=can0.service
 
 [Service]
+NotifyAccess=main
+WatchdogSec=800ms
+WatchdogSignal=SIGKILL
+TimeoutStopSec=1s
 User=demobot
 WorkingDirectory=/home/demobot/botdrive
 ExecStart=/usr/bin/python3 -u /home/demobot/botdrive/botdrive.py
