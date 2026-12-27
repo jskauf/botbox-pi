@@ -1,0 +1,9 @@
+# Circuit Launch lighting. 83 V4L2 units = 8.3 ms, approximately 1/120 s.
+# Only the UC684 capture node, after 60-persistent-v4l.rules identifies it.
+# The shutter control is inactive until auto exposure is switched to manual.
+ACTION=="add", SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", ATTR{index}=="0", \
+  ENV{ID_SERIAL}=="Arducam_Technology_Co.__Ltd._Arducam_1080P_Low_Light_UC684", \
+  ENV{ID_VENDOR_ID}=="0c45", ENV{ID_MODEL_ID}=="0261", \
+  RUN+="/usr/bin/v4l2-ctl -d $devnode -c power_line_frequency=2", \
+  RUN+="/usr/bin/v4l2-ctl -d $devnode -c auto_exposure=1", \
+  RUN+="/usr/bin/v4l2-ctl -d $devnode -c exposure_time_absolute=83"

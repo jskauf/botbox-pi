@@ -22,6 +22,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import can
@@ -84,12 +85,38 @@ except FileNotFoundError:
 CMD_TIMEOUT = 0.5
 IDLE_DISARM = 120.0
 OWNER_HOLD = 1.0
-TICK = 0.05
+TICK = 1 / 40  # seconds, independent of feedback and health polling
 SCAN_LIMIT = 48.0
 MAX_LOOP_GAP = 0.45
 WHEEL_INTERVAL = 0.10
 STATUS_INTERVAL = 0.50
 SDO_TIMEOUT = 0.25
+DRIVE_GENERATION = uuid.uuid4().hex
+
+
+class _StopPending(Exception):
+    """Abandon a partial feedback sample and service a concurrent stop."""
+
+
+def next_slot_ns(slot_ns, now_ns, period_ns):
+    """First future slot on this timeline. Never replay missed iterations."""
+    return slot_ns + (1 + max(0, now_ns - slot_ns) // period_ns) * period_ns
+
+
+def ramp_rpm(cur, target, step, carry):
+    """Quantize the bounded ramp, retaining only fractional RPM in its direction."""
+    target = round(target)
+    if cur * target >= 0 and abs(target) <= abs(cur):
+        return target, 0.0  # Same-direction slowing and zero are immediate.
+    direction = 1 if target > cur else -1
+    budget = step + max(0.0, direction * carry)
+    delta = int(budget)
+    if delta >= abs(target - cur):
+        return target, 0.0
+    new = cur + direction * delta
+    remainder = 0.0 if cur and cur * new <= 0 else direction * (budget - delta)
+    return new, remainder
+
 
 def watchdog_tick():
     # Only completed control iterations can keep the service alive.
@@ -193,10 +220,14 @@ class Controller(threading.Thread):
         self.remote = None
         self.rpm_stamp_ms = None
         self.rpm_sample_id = 0
+        self.drive_seq = 0
+        self.ramp_carry = [0.0, 0.0]
+        self.skipped_slots = 0
+        self.control_ticks = 0
         self.scan_deadline = None
         self.stop_pending = True
         self.stopped = threading.Event()
-        self.rpm_at = self.last_poll = self.last_wheels = None
+        self.rpm_at = self.status_due_ns = self.wheels_due_ns = None
         self.follow = None
         self.follow_seq = -1
         self.follow_deadline = None
@@ -204,7 +235,7 @@ class Controller(threading.Thread):
         self.brake_generation = self.brake_sent = 0
 
     def _brake_locked(self):
-        # A newer command may arrive before the next 50 ms motor tick. Still
+        # A newer command may arrive before the next motor tick. Still
         # require a zero output before a different speed or owner takes over.
         if self.armed and (self.v or self.w or any(self.cur)):
             self.brake_generation += 1
@@ -340,7 +371,10 @@ class Controller(threading.Thread):
         with self.lock:
             now = time.monotonic()
             self._expire_locked(now)
+            self.drive_seq += 1
             return {
+                "drive_generation": DRIVE_GENERATION, "drive_seq": self.drive_seq,
+                "drive_skipped_slots": self.skipped_slots, "drive_ticks": self.control_ticks,
                 "name": CFG["name"], "armed": self.armed, "online": self.online,
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
@@ -349,6 +383,7 @@ class Controller(threading.Thread):
                 "web_arm_session": self.web_arm_session,
                 "rpm": [round(x) for x in self.actual],
                 "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
+                "rpm_mono_ms": None if self.rpm_at is None else self.rpm_at * 1000,
                 "remote": self.remote,
                 "pin": bool(CFG["pin"]), "led": LED.snapshot(),
             }
@@ -365,6 +400,7 @@ class Controller(threading.Thread):
                     (self.scan_deadline is not None and now >= self.scan_deadline) or
                     (self.v == self.w == 0) or stamp != self.cmd_t):
                 new = [0.0, 0.0]
+                self.ramp_carry = [0.0, 0.0]
         if braking or new != self.cur or now - last_send > .25:
             drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
             last_send = now
@@ -373,29 +409,40 @@ class Controller(threading.Thread):
             self.cur = new
         return last_send
 
-    def _poll_feedback(self, drive, now, last_tick):
+    def _poll_feedback(self, drive, now, last_tick, slot_ns=None):
+        # Use scheduled slots for cadence, actual times for safety and sample age.
+        # A few microseconds of early/late wake-up must not cost a whole tick.
+        if slot_ns is None:
+            slot_ns = round(now * 1e9)
         confirming = self.stop_pending and not self.armed
-        full_status = confirming or self.last_poll is None or now - self.last_poll >= STATUS_INTERVAL
-        if not full_status and (not self.armed or now - self.last_wheels < WHEEL_INTERVAL):
+        full_status = confirming or self.status_due_ns is None or slot_ns >= self.status_due_ns
+        if not full_status and (not self.armed or slot_ns < self.wheels_due_ns):
+            return
+        if self.armed and self.stop_pending:
             return
         if self.armed and now - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
             raise TimeoutError("Drive feedback delayed")
-        self.last_wheels = now
+        self.wheels_due_ns = slot_ns + round(WHEEL_INTERVAL * 1e9)
         left, right = drive.status()
         # Keep the original slow health poll. While armed, sample
         # the status word and wheel pair more often on this same
         # CAN thread. Never stack several transport timeout windows.
         def read(index, sub):
+            if self.armed and self.stop_pending:
+                raise _StopPending
             if self.armed and time.monotonic() - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
                 raise TimeoutError("Drive feedback delayed")
             return drive.read(index, sub)
-        if full_status:
-            self.last_poll = now
-            volts = int.from_bytes(read(0x2035, 0)[:2], "little") / 100.0
-            fault = int.from_bytes(read(0x603F, 0), "little")
-        rpm_stamp_ms = time.time_ns() // 1_000_000
-        rpm_at = time.monotonic()
-        actual = [struct.unpack("<i", read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+        try:
+            if full_status:
+                self.status_due_ns = slot_ns + round(STATUS_INTERVAL * 1e9)
+                volts = int.from_bytes(read(0x2035, 0)[:2], "little") / 100.0
+                fault = int.from_bytes(read(0x603F, 0), "little")
+            rpm_stamp_ms = time.time_ns() // 1_000_000
+            rpm_at = time.monotonic()
+            actual = [struct.unpack("<i", read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+        except _StopPending:
+            return
         with self.lock:
             self.online = True
             if full_status:
@@ -423,8 +470,14 @@ class Controller(threading.Thread):
         drive = None
         last_send = idle_since = 0.0
         last_tick = time.monotonic()
+        period_ns = round(TICK * 1e9)
+        slot_ns = last_ramp_ns = time.monotonic_ns()
         while True:
             try:
+                # Account for scheduler oversleep as well as slow CAN transactions.
+                missed = max(0, time.monotonic_ns() - slot_ns) // period_ns
+                slot_ns += missed * period_ns
+                self.skipped_slots += missed
                 if drive is None:
                     drive = Zlac(CFG["can_interface"], CFG["node_id"])
                     drive.disable()
@@ -434,7 +487,7 @@ class Controller(threading.Thread):
                     drive.disable()
                     self.armed = False
                     self.cur = [0.0, 0.0]
-                self._poll_feedback(drive, now, last_tick)
+                self._poll_feedback(drive, now, last_tick, slot_ns)
 
                 # Polling and enabling can block. Never reuse a pre-I/O timestamp.
                 now = time.monotonic()
@@ -446,6 +499,8 @@ class Controller(threading.Thread):
                     drive.enable()
                     self.armed = True
                     idle_since = time.monotonic()
+                    last_ramp_ns = time.monotonic_ns()
+                    self.ramp_carry = [0.0, 0.0]
                     with self.lock:
                         if self.want_armed:
                             self.message = "armed"
@@ -474,21 +529,29 @@ class Controller(threading.Thread):
                     left_t, right_t = v + w, v - w
                     scale = max(1.0, abs(left_t), abs(right_t))
                     target = [left_t / scale * top, right_t / scale * top]
-                    step = CFG["accel_rpm_per_s"] * TICK
+                    # Bound elapsed time at one slot even after an overrun. A
+                    # short recovery interval earns only its actual acceleration.
+                    ramp_ns = time.monotonic_ns()
+                    elapsed_ns = min(period_ns, max(0, ramp_ns - last_ramp_ns))
+                    last_ramp_ns = ramp_ns
+                    step = CFG["accel_rpm_per_s"] * elapsed_ns / 1e9
                     new = []
-                    for cur, tgt in zip(self.cur, target):
-                        if abs(tgt) < abs(cur) and cur * tgt >= 0:
-                            new.append(tgt)                       # slowing down: immediate
-                        else:
-                            new.append(cur + max(-step, min(step, tgt - cur)))
+                    for i, (cur, tgt) in enumerate(zip(self.cur, target)):
+                        value, self.ramp_carry[i] = ramp_rpm(cur, tgt, step, self.ramp_carry[i])
+                        new.append(value)
                     last_send = self._send_output(drive, new, stamp, last_send)
                     if any(abs(x) > 0.5 for x in self.cur):
                         idle_since = now
                     elif now - idle_since > IDLE_DISARM:
                         self.stop("auto-stopped after standing still")
                 watchdog_tick()
+                self.control_ticks += 1
                 last_tick = time.monotonic()
-                time.sleep(TICK)
+                due_ns = next_slot_ns(slot_ns, time.monotonic_ns(), period_ns)
+                self.skipped_slots += (due_ns - slot_ns) // period_ns - 1
+                slot_ns = due_ns
+                while (remaining_ns := slot_ns - time.monotonic_ns()) > 0:
+                    time.sleep(remaining_ns / 1e9)
             except Exception as exc:
                 # Revoke ownership and attempt both outputs even if the first fails.
                 self.stop("Drive I/O fault")
@@ -517,6 +580,7 @@ class Controller(threading.Thread):
                 drive = None
                 # Without a successful tick systemd also runs ExecStopPost.
                 time.sleep(.1)
+                slot_ns = time.monotonic_ns()
 
 
 CTRL = Controller()
