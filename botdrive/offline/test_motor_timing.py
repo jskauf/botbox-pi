@@ -14,9 +14,16 @@ class TimingTests(unittest.TestCase):
         candidate, faster = benchmark().values()
         for case, hz in ((candidate, 20), (faster, 40)):
             self.assertAlmostEqual(case["loop"]["hz"], hz, places=2)
-            self.assertAlmostEqual(case["wheel"]["hz"], 10, places=2)
+            # The 20 Hz reference loop misses its first read during enable.
+            self.assertAlmostEqual(case["wheel"]["hz"], 20, delta=.01)
             self.assertAlmostEqual(case["health"]["hz"], 2, places=2)
         self.assertEqual(load().TICK, .025)
+
+    def test_armed_wheel_pair_every_second_tick(self):
+        h = Harness(hz=40, jitter=False, work=False).run(81)
+        self.assertEqual(h.feedback, h.starts[::2])
+        self.assertEqual(h.full, h.starts[::20])
+        self.assertEqual(h.c.skipped_slots, 0)
 
     def test_disarmed_keeps_low_poll_rate(self):
         h = Harness(moving=False).run(201)
@@ -100,7 +107,7 @@ class TimingTests(unittest.TestCase):
         h.on_read = stop_during_pair
         h.run(6)
         self.assertEqual(len(cutoff), 1)
-        self.assertEqual(h.c.rpm_sample_id, 3)  # two good pairs and disabled confirmation
+        self.assertEqual(h.c.rpm_sample_id, 4)  # three good pairs and disabled confirmation
         self.assertTrue(h.c.stopped.is_set())
         self.assertIsNone(h.c.owner)
         self.assertTrue(all((l,r) == (0,0) for t,l,r in h.outputs if t >= cutoff[0]))

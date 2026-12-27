@@ -148,19 +148,30 @@ class DriveTests(unittest.TestCase):
     def test_fast_feedback_updates_only_complete_samples(self):
         self.sink.status.return_value = (0x27, 0x27)
         self.sink.read.return_value = bytes(4)
-        for n in range(20):
-            self.t = 10 + n*.051
-            self.c._poll_feedback(self.sink, self.t, self.t-.051)
-        self.assertEqual(self.c.rpm_sample_id, 10)
-        self.assertEqual(self.sink.status.call_count, 10)
+        for n in range(40):
+            self.t = 10 + n*.025
+            self.c._poll_feedback(self.sink, self.t, self.t-.025)
+        self.assertEqual(self.c.rpm_sample_id, 20)
+        self.assertEqual(self.sink.status.call_count, 20)
         self.assertEqual(self.sink.read.call_args_list.count(call(0x603F,0)), 2)
-        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,1)), 10)
-        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,2)), 10)
-        self.t += .051
-        self.sink.read.side_effect = [bytes(4), TimeoutError()]
+        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,1)), 20)
+        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,2)), 20)
+        self.t += .025
+        self.sink.read.side_effect = [bytes(4), bytes(4), bytes(4), TimeoutError()]
         with self.assertRaises(TimeoutError):
             self.c._poll_feedback(self.sink, self.t, self.t-.051)
-        self.assertEqual(self.c.rpm_sample_id, 10)
+        self.assertEqual(self.c.rpm_sample_id, 20)
+
+    def test_odometry_preserves_driver_precision(self):
+        self.sink.status.return_value = (0x27, 0x27)
+        pair = [4*self.d.CFG['left_sign'], -16*self.d.CFG['right_sign']]
+        self.sink.read.side_effect = [bytes(4), bytes(4)] + [
+            v.to_bytes(4, 'little', signed=True) for v in pair]
+        self.c._poll_feedback(self.sink, self.t, self.t-.025)
+        snap = self.c.snapshot()
+        self.assertEqual(snap['rpm'], [0, -2])
+        self.assertEqual(snap['odom_rpm'], [.4, -1.6])
+        self.assertEqual(snap['rpm_sample_id'], 1)
 
     def test_estop_revokes_and_disable_requires_parked_feedback(self):
         self.acquire()

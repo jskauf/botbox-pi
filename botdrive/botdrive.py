@@ -90,7 +90,7 @@ OWNER_HOLD = 1.0
 TICK = 1 / 40  # seconds, independent of feedback and health polling
 SCAN_LIMIT = 48.0
 MAX_LOOP_GAP = 0.45
-WHEEL_INTERVAL = 0.10
+WHEEL_INTERVAL = 1 / 20  # Armed only. Full health and parked reads stay at 2 Hz.
 STATUS_INTERVAL = 0.50
 SDO_TIMEOUT = 0.25
 DRIVE_GENERATION = uuid.uuid4().hex
@@ -402,6 +402,7 @@ class Controller(threading.Thread):
                 "follow_capable": True, "follow_active": self.follow is not None,
                 "web_arm_session": self.web_arm_session,
                 "rpm": [round(x) for x in self.actual],
+                "odom_rpm": list(self.actual),  # Tenths of an RPM, same pair and timestamp.
                 "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
                 "rpm_mono_ms": None if self.rpm_at is None else self.rpm_at * 1000,
                 "remote": self.remote,
