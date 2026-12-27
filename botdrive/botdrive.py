@@ -19,6 +19,8 @@ import math
 import os
 import struct
 import socket
+import socketserver
+import stat
 import subprocess
 import threading
 import time
@@ -92,6 +94,8 @@ WHEEL_INTERVAL = 0.10
 STATUS_INTERVAL = 0.50
 SDO_TIMEOUT = 0.25
 DRIVE_GENERATION = uuid.uuid4().hex
+MOTOR_SOCKET = os.path.join(HERE, ".onboard", "motor.sock")
+MAX_MOTOR_REQUEST = 4096
 
 
 class _StopPending(Exception):
@@ -200,13 +204,19 @@ class Zlac:
 class Controller(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
-        self.lock = threading.Lock()
+        # Local command acceptance and its diagnostic snapshot share a single
+        # critical section. Socket I/O and serialization stay outside it.
+        self.lock = threading.RLock()
         self.want_armed = False
         self.web_arm_session = None
         self.armed = False
         self.v = 0.0
         self.w = 0.0
         self.cmd_t = 0.0
+        self.cmd_seq = self.cmd_accepted_ns = self.last_stop_ns = 0
+        self.target_seq = None
+        self.output_cmd_seq = self.output_tick_ns = 0
+        self.output_write_ns = None
         self.owner = None
         self.owner_t = 0.0
         self.level = 0
@@ -234,12 +244,19 @@ class Controller(threading.Thread):
         self.used_follows = set()
         self.brake_generation = self.brake_sent = 0
 
+    def _accept_locked(self, v, w, now):
+        self.v, self.w, self.cmd_t = v, w, now
+        self.cmd_seq += 1
+        self.target_seq = self.cmd_seq
+        self.cmd_accepted_ns = time.monotonic_ns()
+
     def _brake_locked(self):
         # A newer command may arrive before the next motor tick. Still
         # require a zero output before a different speed or owner takes over.
         if self.armed and (self.v or self.w or any(self.cur)):
             self.brake_generation += 1
         self.v = self.w = 0.0
+        self.target_seq = None
         if self.follow is not None:
             self.follow = self.follow_deadline = self.owner = None
             self.follow_seq = -1
@@ -251,6 +268,7 @@ class Controller(threading.Thread):
             elif now >= self.follow_deadline:
                 # A frame deadline ends motion, not the operator's session.
                 self.v = self.w = 0.0
+                self.target_seq = None
 
     def follow_command(self, source, data):
         """Pi-only sequenced lease. Acquisition cannot itself move the robot."""
@@ -298,13 +316,14 @@ class Controller(threading.Thread):
                     not 0 <= v <= .52 or not abs(w) <= .625 or v + .6*abs(w) > .520000001):
                 if matching:
                     self.v = self.w = 0.0
+                    self.target_seq = None
                 return False
             if start:
                 self.used_follows.add(token)
                 self.follow = token
             self.follow_seq = seq
             self.follow_deadline = deadline / 1000
-            self.v, self.w, self.cmd_t = v, w, now
+            self._accept_locked(v, w, now)
             self.owner, self.owner_t = source, now
             return True
 
@@ -328,7 +347,7 @@ class Controller(threading.Thread):
                     self._brake_locked()
                 if active:
                     self.owner, self.owner_t = source, now
-                self.v, self.w, self.cmd_t = v, w, now
+                self._accept_locked(v, w, now)
             return True
 
     def arm(self, *, dashboard=False, scan=False):
@@ -349,6 +368,7 @@ class Controller(threading.Thread):
 
     def stop(self, why="stopped"):
         with self.lock:
+            self.last_stop_ns = time.monotonic_ns()
             self._brake_locked()
             self.used_follows.clear()
             self.want_armed = False
@@ -388,7 +408,7 @@ class Controller(threading.Thread):
                 "pin": bool(CFG["pin"]), "led": LED.snapshot(),
             }
 
-    def _send_output(self, drive, new, stamp, last_send):
+    def _send_output(self, drive, new, stamp, last_send, *, target_seq=None, tick_ns=None):
         # Recheck after potentially slow feedback reads, just before CAN I/O.
         # Do not hold the state lock across a driver transaction.
         with self.lock:
@@ -396,17 +416,31 @@ class Controller(threading.Thread):
             self._expire_locked(now)
             barrier = self.brake_generation
             braking = barrier != self.brake_sent
+            if tick_ns is None:
+                tick_ns = time.monotonic_ns()
+                target_seq = self.target_seq
             if (braking or not self.want_armed or now - stamp >= CMD_TIMEOUT or
                     (self.scan_deadline is not None and now >= self.scan_deadline) or
-                    (self.v == self.w == 0) or stamp != self.cmd_t):
+                    stamp != self.cmd_t or target_seq != self.target_seq):
+                # A safety zero isn't output for the discarded or next target.
+                target_seq = None
+            if target_seq is None or self.v == self.w == 0:
                 new = [0.0, 0.0]
                 self.ramp_carry = [0.0, 0.0]
+        write_ns = None
         if braking or new != self.cur or now - last_send > .25:
             drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
+            write_ns = time.monotonic_ns()
             last_send = now
         with self.lock:
             self.brake_sent = barrier
             self.cur = new
+            # Store only the first processed tick, even when ramping, refreshing
+            # unchanged RPM, or a new command arrived during the driver write.
+            if target_seq is not None and target_seq != self.output_cmd_seq:
+                self.output_cmd_seq = target_seq
+                self.output_tick_ns = tick_ns
+                self.output_write_ns = write_ns
         return last_send
 
     def _poll_feedback(self, drive, now, last_tick, slot_ns=None):
@@ -514,7 +548,8 @@ class Controller(threading.Thread):
                 with self.lock:
                     self._expire_locked(time.monotonic())
                     want, v, w = self.want_armed, self.v, self.w
-                    stamp = self.cmd_t
+                    stamp, target_seq = self.cmd_t, self.target_seq
+                    tick_ns = time.monotonic_ns()
                     top = CFG["speed_levels_rpm"][self.level]
                 if not want and self.armed:
                     drive.disable()
@@ -539,7 +574,8 @@ class Controller(threading.Thread):
                     for i, (cur, tgt) in enumerate(zip(self.cur, target)):
                         value, self.ramp_carry[i] = ramp_rpm(cur, tgt, step, self.ramp_carry[i])
                         new.append(value)
-                    last_send = self._send_output(drive, new, stamp, last_send)
+                    last_send = self._send_output(drive, new, stamp, last_send,
+                                                  target_seq=target_seq, tick_ns=tick_ns)
                     if any(abs(x) > 0.5 for x in self.cur):
                         idle_since = now
                     elif now - idle_since > IDLE_DISARM:
@@ -726,6 +762,167 @@ with open(os.path.join(HERE, "page.html"), "rb") as fh:
     PAGE = fh.read()
 
 
+def _pin_ok(data):
+    return not CFG["pin"] or str(data.get("pin", "")) == str(CFG["pin"])
+
+
+def _command_reply(controller, data, *, local):
+    source = "web:" + str(data.get("id", "?"))[:12]
+    if any(k in data for k in ("follow", "start_follow", "end_follow")):
+        if not local:
+            return 403, {"error": "Follow commands require the local dashboard"}
+        mine = controller.follow_command(source, data)
+    else:
+        mine = controller.command(source, data.get("v", 0), data.get("w", 0))
+    snap = controller.snapshot()
+    snap["mine"] = mine
+    return 200, snap
+
+
+def motor_reply(controller, request, received_ns):
+    """Admit a single local request with an absolute same-host deadline."""
+    if not isinstance(request, dict) or type(request.get("expires_ns")) is not int:
+        return 400, {"error": "bad request"}
+    path, data = request.get("path"), request.get("data")
+    if path == "/cmd":
+        if not isinstance(data, dict):
+            return 400, {"error": "bad request"}
+        if not _pin_ok(data):
+            return 403, {"error": "wrong PIN"}
+    elif path != "/status":
+        return 404, {"error": "not found"}
+    elif data is not None:
+        return 400, {"error": "bad request"}
+    with controller.lock:
+        locked_ns = time.monotonic_ns()
+        if path == "/status":
+            code, body = 200, controller.snapshot()
+        else:
+            # Never discard a brake or token revocation merely because the
+            # sender timed out. All requests still pass the normal owner gates.
+            if (data.get("v") or data.get("w")) and data.get("end_follow") is not True:
+                if locked_ns >= request["expires_ns"]:
+                    if "follow" in data:
+                        # Apply the sequenced lease's stale-frame rule too.
+                        # This retires a matching sequence without admitting
+                        # motion or letting an older in-flight frame resume it.
+                        controller.follow_command("web:" + str(data.get("id", "?"))[:12],
+                                                  dict(data, deadline_ms=0))
+                    return 408, {"error": "Drive command expired"}
+                if (received_ns < max(controller.last_stop_ns, controller.cmd_accepted_ns) or
+                        ("arm_session" in data and data["arm_session"] != controller.web_arm_session)):
+                    return 409, {"error": "Drive command superseded"}
+            code, body = _command_reply(controller, data, local=True)
+        body.update(motor_received_ns=received_ns, motor_lock_ns=locked_ns,
+                    cmd_seq=controller.cmd_seq, cmd_accepted_ns=controller.cmd_accepted_ns,
+                    output_cmd_seq=controller.output_cmd_seq, output_tick_ns=controller.output_tick_ns,
+                    output_write_ns=controller.output_write_ns)
+        return code, body
+
+
+class MotorHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            while True:
+                raw = self.rfile.readline(MAX_MOTOR_REQUEST + 1)
+                received_ns = time.monotonic_ns()
+                if not raw:
+                    return
+                if len(raw) > MAX_MOTOR_REQUEST or not raw.endswith(b"\n"):
+                    self.wfile.write(b'{"code":400,"body":{"error":"bad request"}}\n')
+                    return
+                try:
+                    request = json.loads(raw.decode("utf-8"))
+                    code, body = motor_reply(self.server.controller, request, received_ns)
+                except (ValueError, OverflowError, RecursionError, TypeError):
+                    code, body = 400, {"error": "bad request"}
+                self.wfile.write(json.dumps({"code": code, "body": body}).encode() + b"\n")
+        except OSError:
+            # A failed reply is never retried. The command watchdog continues
+            # independently of this connection.
+            return
+
+
+def _peer_uid(sock):
+    if hasattr(socket, "SO_PEERCRED"):
+        peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        return struct.unpack("iII", peer)[1]
+    if hasattr(socket, "LOCAL_PEERCRED"):  # BSD xucred
+        peer = sock.getsockopt(getattr(socket, "SOL_LOCAL", 0), socket.LOCAL_PEERCRED, 128)
+        return struct.unpack_from("II", peer)[1]
+    raise OSError("No local peer credential support")
+
+
+class MotorServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Private local control channel. No arming, speed or session management."""
+    request_queue_size = 48
+    daemon_threads = True
+
+    def __init__(self, controller, path=MOTOR_SOCKET):
+        self.controller = controller
+        self._slots = threading.BoundedSemaphore(self.request_queue_size)
+        self._identity = None
+        super().__init__(path, MotorHandler)
+
+    def server_bind(self):
+        path = self.server_address
+        parent = os.path.dirname(path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError("Unsafe motor socket directory")
+        os.chmod(parent, 0o700)
+        if os.path.lexists(path):
+            info = os.lstat(path)
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                raise PermissionError("Unsafe motor socket path")
+            # A crashed process can leave a socket. Never steal a live one.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(.05)
+                try:
+                    probe.connect(path)
+                except ConnectionRefusedError:
+                    if not os.path.samestat(info, os.lstat(path)):
+                        raise
+                    os.unlink(path)
+                else:
+                    raise FileExistsError("Motor socket in use")
+        super().server_bind()
+        self._identity = os.lstat(path)
+        os.chmod(path, 0o600)
+
+    def server_close(self):
+        super().server_close()
+        if self._identity is not None:
+            try:
+                if os.path.samestat(self._identity, os.lstat(self.server_address)):
+                    os.unlink(self.server_address)
+            except FileNotFoundError:
+                pass
+            self._identity = None
+
+    def verify_request(self, request, client_address):
+        try:
+            return _peer_uid(request) == os.geteuid()
+        except (OSError, struct.error):
+            return False
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -763,19 +960,10 @@ class Handler(BaseHTTPRequestHandler):
             if not confirmed or snap["armed"] or not snap["online"] or snap["rpm"] != [0, 0]:
                 return self._send(503, {"error": "Stop not confirmed"})
             return self._send(200, snap)
-        if CFG["pin"] and str(data.get("pin", "")) != str(CFG["pin"]):
+        if not _pin_ok(data):
             return self._send(403, {"error": "wrong PIN"})
         if self.path == "/cmd":
-            source = "web:" + str(data.get("id", "?"))[:12]
-            if any(k in data for k in ("follow", "start_follow", "end_follow")):
-                if self.client_address[0] != "127.0.0.1":
-                    return self._send(403, {"error": "Follow commands require the local dashboard"})
-                mine = CTRL.follow_command(source, data)
-            else:
-                mine = CTRL.command(source, data.get("v", 0), data.get("w", 0))
-            snap = CTRL.snapshot()
-            snap["mine"] = mine
-            return self._send(200, snap)
+            return self._send(*_command_reply(CTRL, data, local=self.client_address[0] == "127.0.0.1"))
         if self.path == "/arm":
             local = self.client_address[0] == "127.0.0.1"
             # The deployed map sweep sends a local empty arm request.
@@ -792,16 +980,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    motor_server = MotorServer(CTRL)
     CTRL.start()
     if CFG["led"].get("on_at_start"):
         LED.set(on=True)
     threading.Thread(target=gamepad_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", CFG["port"]), Handler)
     server.daemon_threads = True
+    threading.Thread(target=motor_server.serve_forever, args=(.05,), daemon=True).start()
     try:
         server.serve_forever()
     finally:
         CTRL.stop("service stopping")
+        motor_server.shutdown()
+        motor_server.server_close()
         time.sleep(0.3)
 
 

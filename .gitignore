@@ -10,3 +10,5 @@ __pycache__/
 *.nmconnection
 tailscaled.state
 botdrive/config.json
+
+/botdrive/.onboard/
