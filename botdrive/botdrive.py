@@ -15,6 +15,8 @@ Safety rules built in:
 """
 
 import json
+from collections import deque
+from itertools import islice
 import math
 import os
 import struct
@@ -134,10 +136,32 @@ def watchdog_tick():
 
 
 
+class OutputHistory:
+    """Bounded RAM history. Single CAN writer. No disk I/O in the motor loop."""
+    def __init__(self, capacity=32768):
+        self.rows = deque(maxlen=capacity)
+        self.last = 0
+        self.lock = threading.Lock()
+
+    def add(self, kind, *fields):
+        with self.lock:
+            self.last += 1
+            self.rows.append((self.last, time.monotonic_ns(), kind, *fields))
+
+    def page(self, after):
+        # Copy references only. A reader never encodes while holding the lock.
+        with self.lock:
+            first = self.last - len(self.rows) + 1
+            offset = max(0, after + 1 - first)
+            rows = list(islice(self.rows, min(offset,len(self.rows)), min(offset+96,len(self.rows))))
+            return dict(first=first, last=self.last, rows=rows, generation=DRIVE_GENERATION)
+
+
 class Zlac:
     """Minimal CANopen SDO client for the ZLAC8015D (same frames as the BringUp scripts)."""
 
     def __init__(self, channel, node_id, timeout=SDO_TIMEOUT):
+        self.output_history = None
         self.tx_id = 0x600 + node_id
         self.rx_id = 0x580 + node_id
         self.node_id = node_id
@@ -194,7 +218,15 @@ class Zlac:
             raise RuntimeError("drive would not enable (status %04X/%04X)" % (left, right))
 
     def set_rpm(self, left, right):
-        self.write(0x60FF, 3, struct.pack("<hh", int(left), int(right)), 0x23)
+        started = time.monotonic_ns()
+        try:
+            self.write(0x60FF, 3, struct.pack("<hh", int(left), int(right)), 0x23)
+        except Exception:
+            if self.output_history is not None:
+                self.output_history.add("failed", started, left, right)
+            raise
+        if self.output_history is not None:
+            self.output_history.add("write", started, left, right)
 
     def disable(self):
         self.set_rpm(0, 0)
@@ -217,6 +249,7 @@ class Controller(threading.Thread):
         self.target_seq = None
         self.output_cmd_seq = self.output_tick_ns = 0
         self.output_write_ns = None
+        self.output_history = OutputHistory()
         self.owner = None
         self.owner_t = 0.0
         self.level = 0
@@ -410,10 +443,28 @@ class Controller(threading.Thread):
                 **({"led": LED.snapshot()} if display else {}),
             }
 
-    def _send_output(self, drive, new, stamp, last_send, *, target_seq=None, tick_ns=None):
-        # Recheck after potentially slow feedback reads, just before CAN I/O.
-        # Do not hold the state lock across a driver transaction.
+    def _ramp_locked(self, elapsed_ns):
+        w = (-self.w if CFG["swap_turn"] else self.w) * CFG["turn_gain"]
+        left, right = self.v + w, self.v - w
+        scale = max(1.0, abs(left), abs(right))
+        top = CFG["speed_levels_rpm"][self.level]
+        step = CFG["accel_rpm_per_s"] * elapsed_ns / 1e9
+        new = []
+        for i, value in enumerate((left, right)):
+            rpm, self.ramp_carry[i] = ramp_rpm(self.cur[i], value / scale * top,
+                                               step, self.ramp_carry[i])
+            new.append(rpm)
+        return new
+
+    def _send_output(self, drive, new, stamp, last_send, *, target_seq=None, tick_ns=None, elapsed_ns=None):
+        # Take one fresh command AFTER feedback. Selection, ramp and final
+        # validation share one critical section. CAN transactions stay outside.
         with self.lock:
+            self._expire_locked(time.monotonic())
+            if elapsed_ns is not None:
+                tick_ns = time.monotonic_ns()
+                stamp, target_seq = self.cmd_t, self.target_seq
+                new = self._ramp_locked(elapsed_ns)
             now = time.monotonic()
             self._expire_locked(now)
             barrier = self.brake_generation
@@ -421,16 +472,31 @@ class Controller(threading.Thread):
             if tick_ns is None:
                 tick_ns = time.monotonic_ns()
                 target_seq = self.target_seq
-            if (braking or not self.want_armed or now - stamp >= CMD_TIMEOUT or
-                    (self.scan_deadline is not None and now >= self.scan_deadline) or
-                    stamp != self.cmd_t or target_seq != self.target_seq):
-                # A safety zero isn't output for the discarded or next target.
+            reason = "target"
+            if braking:
+                reason = "brake"
+            elif not self.want_armed or self.stop_pending or self.estop or self.fault or not self.armed or not self.online:
+                reason = "interlock"
+            elif now - stamp >= CMD_TIMEOUT:
+                reason = "expired"
+            elif self.scan_deadline is not None and now >= self.scan_deadline:
+                reason = "scan_deadline"
+            elif target_seq is None or stamp != self.cmd_t or target_seq != self.target_seq:
+                reason = "superseded"
+            if reason != "target":
                 target_seq = None
-            if target_seq is None or self.v == self.w == 0:
+            elif self.v == self.w == 0:
+                reason = "zero"
+            if reason != "target":
                 new = [0.0, 0.0]
                 self.ramp_carry = [0.0, 0.0]
+            command = self.cmd_seq
+            requested = (self.v, self.w)
         write_ns = None
-        if braking or new != self.cur or now - last_send > .25:
+        send = braking or new != self.cur or now - last_send > .25
+        self.output_history.add("tick", tick_ns, command, target_seq, reason, *requested, *new,
+                         send, self.control_ticks, self.skipped_slots)
+        if send:
             drive.set_rpm(round(new[0]) * CFG["left_sign"], round(new[1]) * CFG["right_sign"])
             write_ns = time.monotonic_ns()
             last_send = now
@@ -516,6 +582,7 @@ class Controller(threading.Thread):
                 self.skipped_slots += missed
                 if drive is None:
                     drive = Zlac(CFG["can_interface"], CFG["node_id"])
+                    drive.output_history = self.output_history
                     drive.disable()
                     self.cur = [0.0, 0.0]
                 now = time.monotonic()
@@ -549,35 +616,16 @@ class Controller(threading.Thread):
                     self.stop("Scan deadline expired")
                 with self.lock:
                     self._expire_locked(time.monotonic())
-                    want, v, w = self.want_armed, self.v, self.w
-                    stamp, target_seq = self.cmd_t, self.target_seq
-                    tick_ns = time.monotonic_ns()
-                    top = CFG["speed_levels_rpm"][self.level]
+                    want = self.want_armed
                 if not want and self.armed:
                     drive.disable()
                     self.armed = False
                     self.cur = [0.0, 0.0]
                 if self.armed:
-                    if now - stamp >= CMD_TIMEOUT:
-                        v = w = 0.0
-                    if CFG["swap_turn"]:
-                        w = -w
-                    w *= CFG["turn_gain"]
-                    left_t, right_t = v + w, v - w
-                    scale = max(1.0, abs(left_t), abs(right_t))
-                    target = [left_t / scale * top, right_t / scale * top]
-                    # Bound elapsed time at one slot even after an overrun. A
-                    # short recovery interval earns only its actual acceleration.
                     ramp_ns = time.monotonic_ns()
                     elapsed_ns = min(period_ns, max(0, ramp_ns - last_ramp_ns))
                     last_ramp_ns = ramp_ns
-                    step = CFG["accel_rpm_per_s"] * elapsed_ns / 1e9
-                    new = []
-                    for i, (cur, tgt) in enumerate(zip(self.cur, target)):
-                        value, self.ramp_carry[i] = ramp_rpm(cur, tgt, step, self.ramp_carry[i])
-                        new.append(value)
-                    last_send = self._send_output(drive, new, stamp, last_send,
-                                                  target_seq=target_seq, tick_ns=tick_ns)
+                    last_send = self._send_output(drive, None, None, last_send, elapsed_ns=elapsed_ns)
                     if any(abs(x) > 0.5 for x in self.cur):
                         idle_since = now
                     elif now - idle_since > IDLE_DISARM:
@@ -788,6 +836,11 @@ def motor_reply(controller, request, received_ns):
     if not isinstance(request, dict) or type(request.get("expires_ns")) is not int:
         return 400, {"error": "bad request"}
     path, data = request.get("path"), request.get("data")
+    if path == "/outputs":
+        if (not isinstance(data,dict) or type(data.get("after")) is not int
+                or not 0 <= data["after"] < 2**63):
+            return 400, {"error": "Invalid history cursor"}
+        return 200, controller.output_history.page(data["after"])
     if path == "/cmd":
         if not isinstance(data, dict):
             return 400, {"error": "bad request"}
