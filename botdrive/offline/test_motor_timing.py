@@ -35,6 +35,10 @@ class TimingTests(unittest.TestCase):
         h.run(88)
         self.assertEqual(h.c.skipped_slots, 1)
         self.assertEqual(h.c.snapshot()['wheel_overruns'], 1)
+        timing=h.c.snapshot()['last_feedback_overrun']
+        self.assertEqual(timing['skipped'],1)
+        self.assertEqual(timing['after_us'],26000)
+        self.assertEqual(sum(timing[k] for k in ('before_us','status_us','health_us','left_us','right_us','after_us')),timing['elapsed_us'])
         self.assertEqual(h.c.snapshot()['wheel_target_hz'], 40)
         self.assertTrue(all(y-x == 25*MS for x,y in zip(h.starts[5:], h.starts[6:])))
         gaps = [y-x for x,y in zip(h.feedback,h.feedback[1:])]

@@ -270,6 +270,9 @@ class Controller(threading.Thread):
         self.control_ticks = 0
         self.feedback_backoff_ns = 0
         self.feedback_overruns = 0
+        self.voltage_due_ns = None
+        self.last_feedback_overrun = None
+        self.feedback_timing = None
         self.scan_deadline = None
         self.stop_pending = True
         self.stopped = threading.Event()
@@ -434,6 +437,7 @@ class Controller(threading.Thread):
                 "wheel_target_hz": round(1 / self._wheel_interval(round(now * 1e9))) if self.armed else round(1 / STATUS_INTERVAL),
                 "wheel_armed_hz": round(1 / WHEEL_INTERVAL),
                 "wheel_overruns": self.feedback_overruns,
+                **({"last_feedback_overrun": self.last_feedback_overrun} if display else {}),
                 "name": CFG["name"], "armed": self.armed, "online": self.online,
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
@@ -525,6 +529,7 @@ class Controller(threading.Thread):
         # A few microseconds of early/late wake-up must not cost a whole tick.
         if slot_ns is None:
             slot_ns = round(now * 1e9)
+        self.feedback_timing = None
         confirming = self.stop_pending and not self.armed
         full_status = confirming or self.status_due_ns is None or slot_ns >= self.status_due_ns
         if not full_status and (not self.armed or slot_ns < self.wheels_due_ns):
@@ -534,7 +539,13 @@ class Controller(threading.Thread):
         if self.armed and now - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
             raise TimeoutError("Drive feedback delayed")
         self.wheels_due_ns = slot_ns + round(self._wheel_interval(slot_ns) * 1e9)
+        # The voltage display can wait for the midpoint between fault polls.
+        # Never add a feedback slot, delay a fault read or double up to catch up.
+        voltage = (not self.armed if full_status else
+                   self.voltage_due_ns is not None and slot_ns >= self.voltage_due_ns)
+        before = time.monotonic_ns()
         left, right = drive.status()
+        status_at = time.monotonic_ns()
         # Keep the original slow health poll. While armed, sample
         # the status word and wheel pair more often on this same
         # CAN thread. Never stack several transport timeout windows.
@@ -547,17 +558,27 @@ class Controller(threading.Thread):
         try:
             if full_status:
                 self.status_due_ns = slot_ns + round(STATUS_INTERVAL * 1e9)
-                volts = int.from_bytes(read(0x2035, 0)[:2], "little") / 100.0
+                self.voltage_due_ns = slot_ns + round(STATUS_INTERVAL * 1e9 / 2)
                 fault = int.from_bytes(read(0x603F, 0), "little")
+            if voltage:
+                volts = int.from_bytes(read(0x2035, 0)[:2], "little") / 100.0
+                if not full_status:
+                    self.voltage_due_ns = None
+            health_at = time.monotonic_ns()
             rpm_stamp_ms = time.time_ns() // 1_000_000
             rpm_at = time.monotonic()
-            actual = [struct.unpack("<i", read(0x606C, s))[0] / 10.0 for s in (1, 2)]
+            actual_left = struct.unpack("<i", read(0x606C, 1))[0] / 10.0
+            left_at = time.monotonic_ns()
+            actual = [actual_left, struct.unpack("<i", read(0x606C, 2))[0] / 10.0]
+            self.feedback_timing = (before, status_at, health_at, left_at,
+                                    time.monotonic_ns(), full_status, voltage)
         except _StopPending:
             return
         with self.lock:
             self.online = True
-            if full_status:
+            if voltage:
                 self.volts = volts
+            if full_status:
                 self.fault = fault
             self.estop = bool((left | right) & 0x8000)
             self.actual = [actual[0] * CFG["left_sign"], actual[1] * CFG["right_sign"]]
@@ -643,7 +664,8 @@ class Controller(threading.Thread):
                 watchdog_tick()
                 self.control_ticks += 1
                 last_tick = time.monotonic()
-                due_ns = next_slot_ns(slot_ns, time.monotonic_ns(), period_ns)
+                finished_ns = time.monotonic_ns()
+                due_ns = next_slot_ns(slot_ns, finished_ns, period_ns)
                 skipped = (due_ns - slot_ns) // period_ns - 1
                 self.skipped_slots += skipped
                 # Never add work to catch up. If armed I/O ran past a slot,
@@ -652,6 +674,17 @@ class Controller(threading.Thread):
                 # deliberate delays, so it is excluded from this accounting.
                 if skipped and armed_at_start and self.armed:
                     self.feedback_overruns += 1
+                    # Publish a completed record only on a miss. The clock
+                    # includes time off CPU, not just bus transaction time.
+                    detail = dict(slot_ns=slot_ns, skipped=skipped,
+                                  elapsed_us=(finished_ns-slot_ns)//1000)
+                    if self.feedback_timing:
+                        start, status, health, left, right, faults, voltage = self.feedback_timing
+                        detail.update(fault_poll=faults, voltage_poll=voltage,
+                                      before_us=(start-slot_ns)//1000, status_us=(status-start)//1000,
+                                      health_us=(health-status)//1000, left_us=(left-health)//1000,
+                                      right_us=(right-left)//1000, after_us=(finished_ns-right)//1000)
+                    self.last_feedback_overrun = detail
                     self.feedback_backoff_ns = due_ns + round(2 * STATUS_INTERVAL * 1e9)
                 slot_ns = due_ns
                 while (remaining_ns := slot_ns - time.monotonic_ns()) > 0:

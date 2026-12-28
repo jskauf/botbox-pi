@@ -145,6 +145,50 @@ class DriveTests(unittest.TestCase):
         self.assertFalse(self.packet(0,start_follow=True))
         self.assertFalse(self.packet(2,.25))
 
+    def test_armed_voltage_and_fault_reads_alternate_and_wheels_stay_paired(self):
+        self.sink.status.return_value = (0x27, 0x27)
+        self.sink.read.side_effect = lambda idx, sub: (2450 if idx==0x2035 else 0).to_bytes(4, 'little')
+        reads = []
+        for index in range(80):
+            self.t = 10 + index * .025
+            self.sink.read.reset_mock()
+            self.c._poll_feedback(self.sink,self.t,self.t-.025)
+            batch = self.sink.read.call_args_list
+            self.assertEqual(batch[-2:], [call(0x606C,1),call(0x606C,2)])
+            self.assertLessEqual(len(batch),3)
+            if len(batch)==3:
+                reads.append((index,batch[0].args[0]))
+        self.assertEqual(reads, [(i,0x2035 if i%20 else 0x603F) for i in range(0,80,10)])
+        self.assertEqual(self.c.volts,24.5)
+        self.assertEqual(self.c.rpm_sample_id,80)
+
+    def test_voltage_cannot_delay_fault_on_a_missed_slot(self):
+        self.sink.status.return_value = (0x27, 0x27)
+        self.sink.read.return_value = bytes(4)
+        self.c._poll_feedback(self.sink,self.t,self.t-.025)
+        self.sink.read.reset_mock()
+        self.sink.read.side_effect = lambda idx, sub: (9 if idx==0x603F else 0).to_bytes(4,'little')
+        self.t += .50
+        self.c._poll_feedback(self.sink,self.t,self.t-.025)
+        self.assertEqual(self.sink.read.call_args_list[0],call(0x603F,0))
+        self.assertNotIn(call(0x2035,0),self.sink.read.call_args_list)
+        self.assertEqual(self.c.fault,9)
+        self.assertFalse(self.c.want_armed)
+
+    def test_stop_on_voltage_read_does_not_commit_partial_pair(self):
+        self.sink.status.return_value = (0x27, 0x27)
+        self.sink.read.return_value = bytes(4)
+        self.c._poll_feedback(self.sink,self.t,self.t-.025)
+        self.t += .25
+        def stop(idx,sub):
+            self.assertEqual(idx,0x2035)
+            self.c.stop()
+            return bytes(4)
+        self.sink.read.side_effect = stop
+        self.c._poll_feedback(self.sink,self.t,self.t-.025)
+        self.assertEqual(self.c.rpm_sample_id,1)
+        self.assertFalse(self.c.want_armed)
+
     def test_fast_feedback_updates_only_complete_samples(self):
         self.sink.status.return_value = (0x27, 0x27)
         self.sink.read.return_value = bytes(4)
@@ -157,7 +201,7 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,1)), 40)
         self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,2)), 40)
         self.t += .025
-        self.sink.read.side_effect = [bytes(4), bytes(4), bytes(4), TimeoutError()]
+        self.sink.read.side_effect = [bytes(4), bytes(4), TimeoutError()]
         with self.assertRaises(TimeoutError):
             self.c._poll_feedback(self.sink, self.t, self.t-.051)
         self.assertEqual(self.c.rpm_sample_id, 40)
@@ -165,7 +209,7 @@ class DriveTests(unittest.TestCase):
     def test_odometry_preserves_driver_precision(self):
         self.sink.status.return_value = (0x27, 0x27)
         pair = [4*self.d.CFG['left_sign'], -16*self.d.CFG['right_sign']]
-        self.sink.read.side_effect = [bytes(4), bytes(4)] + [
+        self.sink.read.side_effect = [bytes(4)] + [
             v.to_bytes(4, 'little', signed=True) for v in pair]
         self.c._poll_feedback(self.sink, self.t, self.t-.025)
         snap = self.c.snapshot()
