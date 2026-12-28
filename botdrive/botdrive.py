@@ -387,7 +387,7 @@ class Controller(threading.Thread):
                 self._brake_locked()
                 self.level = level
 
-    def snapshot(self):
+    def snapshot(self, *, display=True):
         with self.lock:
             now = time.monotonic()
             self._expire_locked(now)
@@ -406,7 +406,8 @@ class Controller(threading.Thread):
                 "rpm_stamp_ms": self.rpm_stamp_ms, "rpm_sample_id": self.rpm_sample_id,
                 "rpm_mono_ms": None if self.rpm_at is None else self.rpm_at * 1000,
                 "remote": self.remote,
-                "pin": bool(CFG["pin"]), "led": LED.snapshot(),
+                "pin": bool(CFG["pin"]),
+                **({"led": LED.snapshot()} if display else {}),
             }
 
     def _send_output(self, drive, new, stamp, last_send, *, target_seq=None, tick_ns=None):
@@ -775,7 +776,9 @@ def _command_reply(controller, data, *, local):
         mine = controller.follow_command(source, data)
     else:
         mine = controller.command(source, data.get("v", 0), data.get("w", 0))
-    snap = controller.snapshot()
+    # Local command consumers never use the display's LED palette. Keep
+    # complete ownership, session, drive and feedback state in every reply.
+    snap = controller.snapshot(display=not local)
     snap["mine"] = mine
     return 200, snap
 
@@ -837,7 +840,9 @@ class MotorHandler(socketserver.StreamRequestHandler):
                     code, body = motor_reply(self.server.controller, request, received_ns)
                 except (ValueError, OverflowError, RecursionError, TypeError):
                     code, body = 400, {"error": "bad request"}
-                self.wfile.write(json.dumps({"code": code, "body": body}).encode() + b"\n")
+                if code == 200 and request.get("path") == "/cmd":
+                    body["motor_ready_ns"] = time.monotonic_ns()
+                self.wfile.write(json.dumps({"code": code, "body": body}, separators=(",", ":")).encode() + b"\n")
         except OSError:
             # A failed reply is never retried. The command watchdog continues
             # independently of this connection.

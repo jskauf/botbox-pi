@@ -110,6 +110,12 @@ class MotorChannel(unittest.TestCase):
         self.assertLessEqual(result["motor_received_ns"], result["motor_lock_ns"])
         self.assertLessEqual(result["motor_lock_ns"], result["cmd_accepted_ns"])
         self.assertEqual(result["cmd_seq"], 1)
+        self.assertLessEqual(result["cmd_accepted_ns"], result["motor_ready_ns"])
+        self.assertIn("drive_ticks",result)
+        self.assertIn("drive_skipped_slots",result)
+        self.assertNotIn("led",result)
+        self.assertIn("led",send()["body"])
+        self.assertIn("led",c.snapshot())
         self.assertFalse(send("/cmd", dict(body, id="another"))["body"]["mine"])
         self.assertEqual(c.cmd_seq, 1)
         self.assertFalse(set(c.snapshot()) & {"cmd_seq", "cmd_accepted_ns", "output_cmd_seq",
