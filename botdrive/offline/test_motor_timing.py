@@ -15,18 +15,36 @@ class TimingTests(unittest.TestCase):
         for case, hz in ((candidate, 20), (faster, 40)):
             self.assertAlmostEqual(case["loop"]["hz"], hz, places=2)
             # The 20 Hz reference loop misses its first read during enable.
-            self.assertAlmostEqual(case["wheel"]["hz"], 20, delta=.01)
+            self.assertAlmostEqual(case["wheel"]["hz"], hz, delta=.01)
             self.assertAlmostEqual(case["health"]["hz"], 2, places=2)
         self.assertEqual(load().TICK, .025)
 
-    def test_armed_wheel_pair_every_second_tick(self):
+    def test_armed_wheel_pair_every_tick(self):
         h = Harness(hz=40, jitter=False, work=False).run(81)
-        self.assertEqual(h.feedback, h.starts[::2])
+        # The driver confirms disabled outputs on slot 0 and arms on slot 1.
+        self.assertEqual(h.feedback, h.starts[:1]+h.starts[2:])
         self.assertEqual(h.full, h.starts[::20])
         self.assertEqual(h.c.skipped_slots, 0)
 
+    def test_missed_motor_slot_temporarily_limits_feedback_only(self):
+        h = Harness(hz=40, jitter=False, work=False)
+        def slow_io():
+            if len(h.ticks)==5:
+                h.clock += 26 * MS
+        h.on_tick = slow_io
+        h.run(88)
+        self.assertEqual(h.c.skipped_slots, 1)
+        self.assertEqual(h.c.snapshot()['wheel_overruns'], 1)
+        self.assertEqual(h.c.snapshot()['wheel_target_hz'], 40)
+        self.assertTrue(all(y-x == 25*MS for x,y in zip(h.starts[5:], h.starts[6:])))
+        gaps = [y-x for x,y in zip(h.feedback,h.feedback[1:])]
+        self.assertGreaterEqual(gaps.count(50*MS), 19)
+        self.assertEqual(gaps[-15:], [25*MS]*15)
+        self.assertEqual(h.full, [h.starts[0]+i*500*MS for i in range(5)])
+
     def test_disarmed_keeps_low_poll_rate(self):
         h = Harness(moving=False).run(201)
+        self.assertEqual(h.c.snapshot()['wheel_target_hz'], 2)
         self.assertEqual(len(h.feedback), 21)
         self.assertEqual(len(h.full), 21)
         self.assertEqual(h.c.rpm_sample_id, 21)

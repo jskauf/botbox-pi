@@ -151,16 +151,16 @@ class DriveTests(unittest.TestCase):
         for n in range(40):
             self.t = 10 + n*.025
             self.c._poll_feedback(self.sink, self.t, self.t-.025)
-        self.assertEqual(self.c.rpm_sample_id, 20)
-        self.assertEqual(self.sink.status.call_count, 20)
+        self.assertEqual(self.c.rpm_sample_id, 40)
+        self.assertEqual(self.sink.status.call_count, 40)
         self.assertEqual(self.sink.read.call_args_list.count(call(0x603F,0)), 2)
-        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,1)), 20)
-        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,2)), 20)
+        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,1)), 40)
+        self.assertEqual(self.sink.read.call_args_list.count(call(0x606C,2)), 40)
         self.t += .025
         self.sink.read.side_effect = [bytes(4), bytes(4), bytes(4), TimeoutError()]
         with self.assertRaises(TimeoutError):
             self.c._poll_feedback(self.sink, self.t, self.t-.051)
-        self.assertEqual(self.c.rpm_sample_id, 20)
+        self.assertEqual(self.c.rpm_sample_id, 40)
 
     def test_odometry_preserves_driver_precision(self):
         self.sink.status.return_value = (0x27, 0x27)

@@ -92,7 +92,8 @@ OWNER_HOLD = 1.0
 TICK = 1 / 40  # seconds, independent of feedback and health polling
 SCAN_LIMIT = 48.0
 MAX_LOOP_GAP = 0.45
-WHEEL_INTERVAL = 1 / 20  # Armed only. Full health and parked reads stay at 2 Hz.
+WHEEL_INTERVAL = TICK  # One complete wheel pair per armed slot.
+WHEEL_BACKOFF = 1 / 20  # Reduce read traffic briefly after a motor deadline miss.
 STATUS_INTERVAL = 0.50
 SDO_TIMEOUT = 0.25
 DRIVE_GENERATION = uuid.uuid4().hex
@@ -267,6 +268,8 @@ class Controller(threading.Thread):
         self.ramp_carry = [0.0, 0.0]
         self.skipped_slots = 0
         self.control_ticks = 0
+        self.feedback_backoff_ns = 0
+        self.feedback_overruns = 0
         self.scan_deadline = None
         self.stop_pending = True
         self.stopped = threading.Event()
@@ -428,6 +431,9 @@ class Controller(threading.Thread):
             return {
                 "drive_generation": DRIVE_GENERATION, "drive_seq": self.drive_seq,
                 "drive_skipped_slots": self.skipped_slots, "drive_ticks": self.control_ticks,
+                "wheel_target_hz": round(1 / self._wheel_interval(round(now * 1e9))) if self.armed else round(1 / STATUS_INTERVAL),
+                "wheel_armed_hz": round(1 / WHEEL_INTERVAL),
+                "wheel_overruns": self.feedback_overruns,
                 "name": CFG["name"], "armed": self.armed, "online": self.online,
                 "estop": self.estop, "fault": self.fault, "volts": self.volts,
                 "level": self.level, "levels": CFG["speed_names"],
@@ -511,6 +517,9 @@ class Controller(threading.Thread):
                 self.output_write_ns = write_ns
         return last_send
 
+    def _wheel_interval(self, slot_ns):
+        return WHEEL_BACKOFF if slot_ns < self.feedback_backoff_ns else WHEEL_INTERVAL
+
     def _poll_feedback(self, drive, now, last_tick, slot_ns=None):
         # Use scheduled slots for cadence, actual times for safety and sample age.
         # A few microseconds of early/late wake-up must not cost a whole tick.
@@ -524,7 +533,7 @@ class Controller(threading.Thread):
             return
         if self.armed and now - last_tick > MAX_LOOP_GAP - SDO_TIMEOUT:
             raise TimeoutError("Drive feedback delayed")
-        self.wheels_due_ns = slot_ns + round(WHEEL_INTERVAL * 1e9)
+        self.wheels_due_ns = slot_ns + round(self._wheel_interval(slot_ns) * 1e9)
         left, right = drive.status()
         # Keep the original slow health poll. While armed, sample
         # the status word and wheel pair more often on this same
@@ -590,6 +599,7 @@ class Controller(threading.Thread):
                     drive.disable()
                     self.armed = False
                     self.cur = [0.0, 0.0]
+                armed_at_start = self.armed
                 self._poll_feedback(drive, now, last_tick, slot_ns)
 
                 # Polling and enabling can block. Never reuse a pre-I/O timestamp.
@@ -634,7 +644,15 @@ class Controller(threading.Thread):
                 self.control_ticks += 1
                 last_tick = time.monotonic()
                 due_ns = next_slot_ns(slot_ns, time.monotonic_ns(), period_ns)
-                self.skipped_slots += (due_ns - slot_ns) // period_ns - 1
+                skipped = (due_ns - slot_ns) // period_ns - 1
+                self.skipped_slots += skipped
+                # Never add work to catch up. If armed I/O ran past a slot,
+                # use the former feedback rate for two health windows. The
+                # next scheduled read still runs. The first enable includes
+                # deliberate delays, so it is excluded from this accounting.
+                if skipped and armed_at_start and self.armed:
+                    self.feedback_overruns += 1
+                    self.feedback_backoff_ns = due_ns + round(2 * STATUS_INTERVAL * 1e9)
                 slot_ns = due_ns
                 while (remaining_ns := slot_ns - time.monotonic_ns()) > 0:
                     time.sleep(remaining_ns / 1e9)
