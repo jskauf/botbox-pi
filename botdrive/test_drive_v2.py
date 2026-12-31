@@ -26,6 +26,7 @@ class DriveTests(unittest.TestCase):
         c = self.c = self.d.Controller()
         c.online = True
         c.stop_pending = False
+        c.battery.observe(26.8, self.t-.5, parked=True)
         c.arm(dashboard=True)
         c.armed = True
         c.rpm_at = self.t
@@ -159,8 +160,40 @@ class DriveTests(unittest.TestCase):
             if len(batch)==3:
                 reads.append((index,batch[0].args[0]))
         self.assertEqual(reads, [(i,0x2035 if i%20 else 0x603F) for i in range(0,80,10)])
-        self.assertEqual(self.c.volts,24.5)
         self.assertEqual(self.c.rpm_sample_id,80)
+        snap = self.c.snapshot()
+        self.assertEqual(snap['volts'], 24.5)
+        self.assertEqual(snap['volts_sample_id'], 5)  # one parked and four armed
+        self.assertEqual(snap['volts_mono_ms'], 11750)
+
+    def test_parked_voltage_sample_is_timed_at_read_and_survives_failed_polls(self):
+        self.c = self.d.Controller()
+        self.sink.status.return_value = (0x21, 0x21)
+
+        def voltage():
+            snap = self.c.snapshot()
+            return snap['volts'], snap['volts_sample_id'], snap['volts_mono_ms']
+
+        def read(index, sub):
+            self.t += .001
+            return (2450 if index == 0x2035 else 0).to_bytes(4, 'little')
+
+        self.assertEqual(voltage(), (None, 0, None))
+        self.sink.read.side_effect = read
+        self.c._poll_feedback(self.sink, self.t, self.t-.025)
+        v, n, stamp = first = voltage()
+        self.assertEqual((v, n), (24.5, 1))
+        self.assertAlmostEqual(stamp, 10002, places=5)
+        self.t += .1
+        self.c._poll_feedback(self.sink, self.t, self.t-.025)
+        self.assertEqual(voltage(), first)
+        for failure in ([bytes(4), TimeoutError()],  # voltage read
+                        [bytes(4), bytes(4), bytes(4), TimeoutError()]):  # second wheel
+            self.t += .5
+            self.sink.read.side_effect = failure
+            with self.assertRaises(TimeoutError):
+                self.c._poll_feedback(self.sink, self.t, self.t-.025)
+            self.assertEqual(voltage(), first)
 
     def test_voltage_cannot_delay_fault_on_a_missed_slot(self):
         self.sink.status.return_value = (0x27, 0x27)
@@ -187,11 +220,12 @@ class DriveTests(unittest.TestCase):
         self.sink.read.side_effect = stop
         self.c._poll_feedback(self.sink,self.t,self.t-.025)
         self.assertEqual(self.c.rpm_sample_id,1)
+        self.assertEqual(self.c.snapshot()['volts_sample_id'], 1)
         self.assertFalse(self.c.want_armed)
 
     def test_fast_feedback_updates_only_complete_samples(self):
         self.sink.status.return_value = (0x27, 0x27)
-        self.sink.read.return_value = bytes(4)
+        self.sink.read.side_effect = lambda i, sub: (2680 if i==0x2035 else 0).to_bytes(4, 'little')
         for n in range(40):
             self.t = 10 + n*.025
             self.c._poll_feedback(self.sink, self.t, self.t-.025)

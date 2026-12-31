@@ -26,7 +26,7 @@ class Fake:
             fn()
         return (0x27,0x27) if self.enabled else (0x1421,0x1421)
     def read(self,i,j):
-        return struct.pack('<i',self.speed if i==0x606c else 0)
+        return struct.pack('<i',self.speed if i==0x606c else (2680 if i==0x2035 else 0))
 class Test(unittest.TestCase):
     def setUp(self):
         self.f=Fake()

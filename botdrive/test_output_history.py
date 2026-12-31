@@ -11,6 +11,7 @@ class TickTests(unittest.TestCase):
         c = self.c = d.Controller()
         c.online = True
         c.stop_pending = False
+        c.battery.observe(26.8, d.time.monotonic(), parked=True)
         c.arm(dashboard=True)
         c.armed = True
         c.cur = [12, 12]

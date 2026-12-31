@@ -12,6 +12,7 @@ Safety rules built in:
   * Stop from anyone always wins and disarms
   * auto-disarm after IDLE_DISARM seconds standing still
   * refuses to arm while the drive reports the external E-stop or a fault
+  * refuses to arm on reserve, stops on critical or stale battery feedback
 """
 
 import json
@@ -30,6 +31,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import can
+
+if __package__:
+    from .battery_policy import BatteryPolicy
+else:
+    from battery_policy import BatteryPolicy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -256,7 +262,9 @@ class Controller(threading.Thread):
         self.level = 0
         self.message = "starting"
         self.online = False
-        self.volts = None
+        self.battery = BatteryPolicy(CFG.get("battery", {}))
+        self.home_lease = None
+        self.reserve_braked = False
         self.estop = False
         self.fault = 0
         self.cur = [0.0, 0.0]
@@ -289,18 +297,41 @@ class Controller(threading.Thread):
         self.target_seq = self.cmd_seq
         self.cmd_accepted_ns = time.monotonic_ns()
 
-    def _brake_locked(self):
+    def _brake_locked(self, *, reserve=False):
         # A newer command may arrive before the next motor tick. Still
         # require a zero output before a different speed or owner takes over.
-        if self.armed and (self.v or self.w or any(self.cur)):
+        if self.armed and (reserve or self.v or self.w or any(self.cur)):
             self.brake_generation += 1
+        if not reserve:
+            self.home_lease = None
         self.v = self.w = 0.0
         self.target_seq = None
         if self.follow is not None:
             self.follow = self.follow_deadline = self.owner = None
             self.follow_seq = -1
 
+    def _battery_guard_locked(self, now):
+        if not self.want_armed:
+            return
+        if not self.battery.fresh(now):
+            self.stop("Battery voltage unavailable")
+        elif self.battery.latch == "critical":
+            self.stop("Critical battery voltage")
+        elif not self.armed and self.battery.locked(now):
+            # Feedback can change between the user's request and drive.enable().
+            self.stop("Battery reserve")
+        elif self.battery.latch == "reserve" and not self.reserve_braked:
+            # Freeze the current private Slow lease. Even an immediate diversion
+            # must pass through one zero CAN output before it can move.
+            self.reserve_braked = True
+            if (now - self.owner_t > OWNER_HOLD or self.follow is not None
+                    or self.scan_deadline is not None or self.level != 0
+                    or not self.battery.cfg["auto_return"]):
+                self.home_lease = None
+            self._brake_locked(reserve=True)
+
     def _expire_locked(self, now):
+        self._battery_guard_locked(now)
         if self.follow is not None:
             if now - self.cmd_t >= CMD_TIMEOUT:
                 self._brake_locked()
@@ -332,6 +363,7 @@ class Controller(threading.Thread):
                 return True
             if (not self.want_armed or not self.armed or self.stop_pending or
                     not self.online or self.estop or self.fault or self.scan_deadline is not None
+                    or self.battery.latch is not None
                     or self.level != 1 or CFG["speed_levels_rpm"][1] != 40 or CFG["turn_gain"] != .6):
                 return False
             start = data.get("start_follow", False)
@@ -360,6 +392,7 @@ class Controller(threading.Thread):
             if start:
                 self.used_follows.add(token)
                 self.follow = token
+                self.home_lease = None
             self.follow_seq = seq
             self.follow_deadline = deadline / 1000
             self._accept_locked(v, w, now)
@@ -367,7 +400,7 @@ class Controller(threading.Thread):
             return True
 
     # ---- called from web / gamepad threads -------------------------------
-    def command(self, source, v, w):
+    def command(self, source, v, w, *, private_session=None, battery_home=False):
         if not all(type(x) in (int, float) and math.isfinite(x) for x in (v, w)):
             return False
         v = max(-1.0, min(1.0, float(v)))
@@ -378,6 +411,24 @@ class Controller(threading.Thread):
             self._expire_locked(now)
             if self.stop_pending or not self.want_armed:
                 return False
+            if v or w:
+                if self.battery.latch == "reserve":
+                    if (not self.armed or not self.online or self.estop or self.fault
+                            or self.level != 0 or not self.battery.cfg["auto_return"]
+                            or self.scan_deadline is not None or self.follow is not None
+                            or self.owner != source or not private_session
+                            or private_session != self.web_arm_session
+                            or self.home_lease != (source, private_session)):
+                        return False
+                    if battery_home is False:
+                        # The route can race the first reserve sample. Keep its
+                        # session and acknowledge a brake, never the old motion.
+                        self._accept_locked(0., 0., now)
+                        return True
+                    if battery_home is not True:
+                        return False
+                elif battery_home is not False:
+                    return False
             free = self.owner is None or now - self.owner_t > OWNER_HOLD
             if self.owner != source and not (free and active):
                 return self.owner == source
@@ -386,6 +437,10 @@ class Controller(threading.Thread):
                     self._brake_locked()
                 if active:
                     self.owner, self.owner_t = source, now
+                if (v or w) and self.battery.latch is None:
+                    self.home_lease = ((source, private_session) if self.armed and self.level == 0
+                                       and private_session and private_session == self.web_arm_session
+                                       and self.scan_deadline is None else None)
                 self._accept_locked(v, w, now)
             return True
 
@@ -393,9 +448,12 @@ class Controller(threading.Thread):
         with self.lock:
             if self.stop_pending or not self.online or self.estop or self.fault:
                 return False
+            if self.battery.locked(time.monotonic()):
+                return False
             if self.scan_deadline is not None or (scan and (self.armed or self.want_armed)):
                 return False
             self._brake_locked()
+            self.reserve_braked = False
             self.stopped.clear()
             if scan:
                 self.scan_deadline = time.monotonic() + SCAN_LIMIT
@@ -439,7 +497,10 @@ class Controller(threading.Thread):
                 "wheel_overruns": self.feedback_overruns,
                 **({"last_feedback_overrun": self.last_feedback_overrun} if display else {}),
                 "name": CFG["name"], "armed": self.armed, "online": self.online,
-                "estop": self.estop, "fault": self.fault, "volts": self.volts,
+                "estop": self.estop, "fault": self.fault, "volts": self.battery.volts,
+                "volts_sample_id": self.battery.sample_id,
+                "volts_mono_ms": None if self.battery.at is None else self.battery.at * 1000,
+                "battery": self.battery.snapshot(now),
                 "level": self.level, "levels": CFG["speed_names"],
                 "message": self.message, "driver": self.owner if now-self.owner_t <= OWNER_HOLD else None,
                 "follow_capable": True, "follow_active": self.follow is not None,
@@ -577,7 +638,13 @@ class Controller(threading.Thread):
         with self.lock:
             self.online = True
             if voltage:
-                self.volts = volts
+                # health_at was captured just after the voltage read, before wheel I/O.
+                sample_at = health_at / 1e9
+                # An overdue poll must not mask an expired battery watchdog.
+                self._battery_guard_locked(sample_at)
+                self.battery.observe(volts, sample_at, parked=not (self.armed or self.want_armed)
+                                     and not any(actual) and not ((left | right) & 4))
+                self._battery_guard_locked(sample_at)
             if full_status:
                 self.fault = fault
             self.estop = bool((left | right) & 0x8000)
@@ -628,6 +695,7 @@ class Controller(threading.Thread):
                 if self.armed and now - last_tick > MAX_LOOP_GAP:
                     self.stop("Drive loop delayed")
                 with self.lock:
+                    self._battery_guard_locked(now)
                     want = self.want_armed
                 if want and not self.armed:
                     drive.enable()
@@ -706,6 +774,7 @@ class Controller(threading.Thread):
                 self.cur = [0.0, 0.0]
                 with self.lock:
                     self.online = False
+                    self.battery.interrupt()
                     self.want_armed = False
                     self.web_arm_session = None
                     self.message = "motor driver not answering" if isinstance(exc, (TimeoutError, OSError, can.CanError)) else str(exc)
@@ -867,18 +936,31 @@ def _pin_ok(data):
     return not CFG["pin"] or str(data.get("pin", "")) == str(CFG["pin"])
 
 
-def _command_reply(controller, data, *, local):
+def _command_reply(controller, data, *, local, private=False):
     source = "web:" + str(data.get("id", "?"))[:12]
+    battery_braked = False
     if any(k in data for k in ("follow", "start_follow", "end_follow")):
         if not local:
             return 403, {"error": "Follow commands require the local dashboard"}
         mine = controller.follow_command(source, data)
     else:
-        mine = controller.command(source, data.get("v", 0), data.get("w", 0))
+        v, w = data.get("v", 0), data.get("w", 0)
+        if private:
+            # Only motor_reply, under the controller lock, can grant this.
+            # The HTTP handler (including localhost) never sets private.
+            identity = data.get("id")
+            session = data.get("arm_session") if isinstance(identity, str) and 0 < len(identity) <= 12 else None
+            home = data.get("battery_home", False)
+            mine = controller.command(source, v, w, private_session=session, battery_home=home)
+            battery_braked = mine and (v or w) and home is False and controller.battery.latch == "reserve"
+        else:
+            mine = controller.command(source, v, w)
     # Local command consumers never use the display's LED palette. Keep
     # complete ownership, session, drive and feedback state in every reply.
     snap = controller.snapshot(display=not local)
     snap["mine"] = mine
+    if battery_braked:
+        snap["battery_braked"] = True
     return 200, snap
 
 
@@ -920,7 +1002,7 @@ def motor_reply(controller, request, received_ns):
                 if (received_ns < max(controller.last_stop_ns, controller.cmd_accepted_ns) or
                         ("arm_session" in data and data["arm_session"] != controller.web_arm_session)):
                     return 409, {"error": "Drive command superseded"}
-            code, body = _command_reply(controller, data, local=True)
+            code, body = _command_reply(controller, data, local=True, private=True)
         body.update(motor_received_ns=received_ns, motor_lock_ns=locked_ns,
                     cmd_seq=controller.cmd_seq, cmd_accepted_ns=controller.cmd_accepted_ns,
                     output_cmd_seq=controller.output_cmd_seq, output_tick_ns=controller.output_tick_ns,

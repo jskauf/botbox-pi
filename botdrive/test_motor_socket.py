@@ -22,6 +22,7 @@ class MotorChannel(unittest.TestCase):
             spec.loader.exec_module(d)
         self.ctrl = c = d.Controller()
         c.online, c.stop_pending = True, False
+        c.battery.observe(26.8, time.monotonic(), parked=True)
         c.arm(dashboard=True)
         c.armed, c.rpm_at = True, time.monotonic()
         c.set_level(1)
@@ -84,6 +85,112 @@ class MotorChannel(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.d.MotorServer(self.ctrl, self.path)
         self.assertTrue(path.is_symlink())
+
+    def reserve(self):
+        c = self.ctrl
+        t = time.monotonic()
+        with c.lock:
+            c.battery = self.d.BatteryPolicy(c.battery.cfg)
+            for i in range(5):
+                c.battery.observe(25.3, t-2+.5*i, parked=False)
+            self.assertEqual(c.snapshot()["battery"]["state"], "reserve")
+
+    def test_reserve_brakes_race_and_allows_only_pinned_private_home(self):
+        self.serve()
+        send, c = self.connect(), self.ctrl
+        c.set_level(0)
+        data = dict(id="route1234567", arm_session=c.web_arm_session, v=.5, w=0)
+        home = dict(data, battery_home=True)
+        self.assertFalse(send("/cmd", home)["body"]["mine"])
+        self.assertTrue(send("/cmd", data)["body"]["mine"])
+        self.reserve()
+        self.assertEqual(c.v, 0)
+        self.assertFalse(c.command("remote", .5, 0))
+        for local in (False, True):
+            self.assertFalse(self.d._command_reply(c, home, local=local)[1]["mine"])
+        for bad in (dict(home, arm_session=""), dict(home, arm_session="other"),
+                    dict(home, id=data["id"]+"x"), dict(home, id="other"),
+                    dict(home, battery_home=1), dict(home, battery_home="true"),
+                    {k:v for k,v in home.items() if k!="arm_session"}):
+            self.assertFalse(send("/cmd", bad)["body"].get("mine"))
+            self.assertEqual((c.v, c.w), (0., 0.))
+        raced = send("/cmd", data)["body"]
+        self.assertTrue(raced["mine"] and raced["battery_braked"])
+        self.assertEqual((c.v, c.w), (0., 0.))
+        self.assertTrue(send("/cmd", home)["body"]["mine"])
+        sink = Mock()
+        last = c._send_output(sink, [10., 10.], c.cmd_t, 0, target_seq=c.target_seq)
+        sink.set_rpm.assert_called_once_with(0, 0)
+        c._send_output(sink, [10., 10.], c.cmd_t, last, target_seq=c.target_seq)
+        sink.set_rpm.assert_called_with(10, -10)
+        self.assertTrue(send("/cmd", dict(id=data["id"], v=0, w=0))["body"]["mine"])
+        c.owner_t -= 2
+        self.assertFalse(send("/cmd", dict(home, id="other"))["body"]["mine"])
+        self.assertTrue(send("/cmd", home)["body"]["mine"])
+        c.set_level(1)
+        c.set_level(0)
+        self.assertFalse(send("/cmd", home)["body"]["mine"])
+        self.assertEqual(c.v, 0)
+
+    def test_reserve_does_not_grant_home_to_ineligible_owner(self):
+        self.serve()
+        send, c = self.connect(), self.ctrl
+        for case in ("idle", "expired", "scan", "medium", "disabled", "http", "no_session"):
+            with self.subTest(case=case):
+                c.battery = self.d.BatteryPolicy({"auto_return":case!="disabled"})
+                c.battery.observe(27, time.monotonic(), parked=True)
+                c.stop()
+                c.stop_pending = c.armed = False
+                c.arm(dashboard=True, scan=case=="scan")
+                c.armed = True
+                c.set_level(1 if case=="medium" else 0)
+                data = dict(id="route", v=.3, w=0, arm_session=c.web_arm_session)
+                if case=="http":
+                    self.assertTrue(self.d._command_reply(c, data, local=True)[1]["mine"])
+                elif case!="idle":
+                    req = dict(data)
+                    if case=="no_session":
+                        del req["arm_session"]
+                    self.assertTrue(send("/cmd", req)["body"]["mine"])
+                if case=="expired":
+                    c.owner_t -= 2
+                self.reserve()
+                self.assertFalse(send("/cmd", dict(data, battery_home=True))["body"]["mine"])
+                self.assertEqual(c.v, 0.)
+
+    def test_reserve_revokes_follow_and_accepts_end(self):
+        self.serve()
+        send, c = self.connect(), self.ctrl
+        start = dict(id="owner", follow="test", arm_session=c.web_arm_session, seq=0,
+                     v=0, w=0, start_follow=True, deadline_ms=time.monotonic()*1000+400)
+        self.assertTrue(send("/cmd", start)["body"]["mine"])
+        moving = dict(start, v=.2, start_follow=False, seq=1)
+        self.assertTrue(send("/cmd", moving)["body"]["mine"])
+        self.reserve()
+        self.assertIsNone(c.follow)
+        self.assertFalse(send("/cmd", dict(moving, seq=2))["body"]["mine"])
+        self.assertTrue(send("/cmd", dict(moving, end_follow=True))["body"]["mine"])
+        self.assertFalse(send("/cmd", dict(start, follow="new"))["body"]["mine"])
+        self.assertEqual(c.v, 0.)
+
+    def test_status_and_command_report_the_same_voltage_sample(self):
+        self.serve()
+        send = self.connect()
+        self.assertEqual(send()["body"]["volts_sample_id"], 1)
+        drive = Mock()
+        drive.status.return_value = (0x27, 0x27)
+        drive.read.side_effect = lambda i, sub: (2410 if i == 0x2035 else 0).to_bytes(4, "little")
+        now = time.monotonic()
+        for offset in (0, .25):
+            self.ctrl._poll_feedback(drive, now, now, slot_ns=round((now+offset)*1e9))
+        public = self.ctrl.snapshot()
+        self.assertEqual(public["volts_sample_id"], 2)
+        self.assertEqual(public["volts"], 24.1)
+        self.assertGreater(public["volts_mono_ms"], 0)
+        for reply in (send(), send("/cmd", dict(id="route", v=0, w=0))):
+            self.assertEqual(reply["code"], 200)
+            for key in ("volts", "volts_sample_id", "volts_mono_ms", "drive_generation", "battery"):
+                self.assertEqual(reply["body"][key], public[key])
 
     def test_malformed_bounded_and_no_arm_or_stop_endpoints(self):
         self.serve()

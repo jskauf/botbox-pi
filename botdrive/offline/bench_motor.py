@@ -1,6 +1,7 @@
 """Run both controller loops in virtual time. No real CAN, config, network or threads."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from statistics import mean, median
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ def load():
     path = ROOT / 'botdrive.py'
     spec = importlib.util.spec_from_file_location('sim_drive', path)
     mod = importlib.util.module_from_spec(spec)
-    with patch.dict('sys.modules', {'can': SimpleNamespace(CanError=OSError)}), \
+    with patch.object(sys, 'path', [str(ROOT), *sys.path]), \
+            patch.dict('sys.modules', {'can': SimpleNamespace(CanError=OSError)}), \
             patch('builtins.open', mock_open(read_data=b'{}')):
         spec.loader.exec_module(mod)
     mod.CFG.update(speed_levels_rpm=[20, 40, 100])
@@ -50,6 +52,7 @@ class Harness:
         self.shutdowns = []
         self.bus = self
         self.enabled = False
+        self.volts = 26.8
         self.on_tick = self.on_read = self.on_sleep = self.on_write = lambda: None
         self.on_enable = lambda: None
         poll_feedback = self.c._poll_feedback
@@ -90,7 +93,7 @@ class Harness:
             self.full.append(self.clock)
         self.on_read()
         self.cost(850_000)
-        return bytes(4)
+        return (round(self.volts * 100) if index == 0x2035 else 0).to_bytes(4, "little")
 
     def set_rpm(self, left, right):
         self.outputs.append((self.clock, left, right))
